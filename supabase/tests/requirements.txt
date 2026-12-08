@@ -1,0 +1,4 @@
+# Database tests for supabase/migrations. Not used at runtime.
+pytest>=8,<9          # test runner, same as backend/
+psycopg[binary]>=3.2,<4   # Postgres driver for running the migrations and queries
+pgserver>=0.1.4,<0.2  # throwaway local Postgres 16, so the tests need no Docker or cloud project
