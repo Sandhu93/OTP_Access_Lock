@@ -14,7 +14,7 @@ from .authentication import MobileBearerAuthentication
 from .models import Device, EnrolledUser, Locker, LockerEnrollment, OtpChallenge, PresenceSession, UnlockRequest
 from .otp import decrypt_otp
 from .serializers import MobileDeviceRegistrationSerializer, MobileHeartbeatSerializer, MobileLockerPresenceSerializer, MobileOtpVerifySerializer, MobilePresenceSerializer, MobileUnlockRequestSerializer, UnlockRequestSerializer
-from .providers import ProviderNotConfigured
+from .providers import GrantDeliveryFailed, ProviderNotConfigured
 from .services import (
     expire_otp_challenge_if_needed,
     expire_unlock_request_if_needed,
@@ -22,6 +22,24 @@ from .services import (
     verify_otp_challenge,
 )
 from .workflow import APPROVED_WAITING
+
+
+GRANT_DELIVERY_FAILED_DETAIL = (
+    "The signed unlock grant could not be delivered to the locker, so it remains locked. "
+    "Check that the locker is online and try again."
+)
+
+
+def _grant_provider_error(exc):
+    """Fail-closed response for signing or MQTT delivery failures; never implies an unlock."""
+    if isinstance(exc, GrantDeliveryFailed):
+        body = {"detail": GRANT_DELIVERY_FAILED_DETAIL, "error_code": "grant_delivery_failed"}
+    else:
+        body = {
+            "detail": "Unlock authorization is temporarily unavailable because the grant provider is not configured. The locker remains locked; contact the administrator.",
+            "error_code": "grant_provider_unavailable",
+        }
+    return Response(body, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
 
 def _fresh_presence_user_ids(unlock_request, now=None):
@@ -282,7 +300,7 @@ class MobilePresenceSessionView(MobileIdentityMixin, APIView):
         try:
             maybe_issue_unlock_grant(unlock_request.id)
         except ProviderNotConfigured as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+            return _grant_provider_error(exc)
         return Response({"session_id": str(presence.id), "last_heartbeat_at": now}, status=status.HTTP_201_CREATED)
 
 
@@ -329,7 +347,7 @@ class MobilePresenceHeartbeatView(MobileIdentityMixin, APIView):
             if presence.request_id:
                 maybe_issue_unlock_grant(presence.request_id)
         except ProviderNotConfigured as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+            return _grant_provider_error(exc)
         return Response({"session_id": str(presence.id), "last_heartbeat_at": presence.last_heartbeat_at})
 
 
@@ -397,14 +415,10 @@ class MobileOtpChallengeVerifyView(MobileIdentityMixin, APIView):
         serializer.is_valid(raise_exception=True)
         try:
             verified = verify_otp_challenge(challenge.id, serializer.validated_data["otp"])
-        except ProviderNotConfigured:
-            return Response(
-                {
-                    "detail": "Unlock authorization is temporarily unavailable because the grant provider is not configured. The locker remains locked; contact the administrator.",
-                    "error_code": "grant_provider_unavailable",
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
+        except ProviderNotConfigured as exc:
+            # The OTP verification rolls back with the failed grant, so the same code can be
+            # retried while the challenge is still valid.
+            return _grant_provider_error(exc)
         challenge.refresh_from_db()
         unlock_request = UnlockRequest.objects.get(id=challenge.request_id)
         body = {

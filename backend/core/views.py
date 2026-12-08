@@ -15,9 +15,9 @@ from .models import AuditLogEntry, Device, EnrolledUser, Locker, LockerPolicy, O
 from .permissions import CanManageInventory, CanReviewUnlockRequest, TenantPermission, tenant_for_request
 from .providers import ProviderNotConfigured, get_mobile_delivery_provider
 from .serializers import AuditLogEntrySerializer, DeviceReviewSerializer, DeviceSerializer, EnrolledUserSerializer, LockerPolicySerializer, LockerSerializer, ReviewSerializer, SecurityAlertSerializer, SiteSerializer, UnlockRequestSerializer
-from .services import EXPIRABLE_REQUEST_STATUSES, WorkflowError, _audit, approve_unlock_request, expire_unlock_request_if_needed, reject_unlock_request
+from .services import EXPIRABLE_REQUEST_STATUSES, GRANT_CONFIRMATION_GRACE, WorkflowError, _audit, approve_unlock_request, expire_unlock_request_if_needed, reject_unlock_request
 from .otp import decrypt_otp
-from .workflow import APPROVED_WAITING
+from .workflow import APPROVED_WAITING, TOKEN_ISSUED
 
 
 class TenantScopedMixin:
@@ -149,7 +149,12 @@ class UnlockRequestViewSet(TenantScopedMixin, viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         queryset = self.scoped_queryset(UnlockRequest.objects.select_related("locker", "requester", "second_party").order_by("-requested_at"))
-        expired_ids = list(queryset.filter(status__in=EXPIRABLE_REQUEST_STATUSES, expires_at__isnull=False, expires_at__lte=timezone.now()).values_list("id", flat=True))
+        now = timezone.now()
+        expired_ids = list(queryset.filter(
+            Q(status__in=EXPIRABLE_REQUEST_STATUSES, expires_at__isnull=False, expires_at__lte=now)
+            # Grants the broker accepted but the lock never confirmed close after their expiry.
+            | Q(status=TOKEN_ISSUED, signed_grant__actuated_at__isnull=True, signed_grant__expires_at__lte=now - GRANT_CONFIRMATION_GRACE)
+        ).values_list("id", flat=True))
         for request_id in expired_ids:
             expire_unlock_request_if_needed(request_id)
         if self.request.query_params.get("status"):

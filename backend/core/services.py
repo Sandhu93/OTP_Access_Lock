@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import secrets
 import uuid
 from datetime import timedelta
@@ -10,8 +11,20 @@ from django.utils import timezone
 from .grants import build_signed_envelope, canonical_claims
 from .models import AuditLogEntry, EnrolledUser, OtpChallenge, PresenceSession, SecurityAlert, SignedUnlockGrant, TenantMembership, UnlockRequest
 from .otp import OTP_MAX_ATTEMPTS, encrypt_otp, expiry_from_now, generate_otp, hash_otp, verify_otp
-from .providers import MobileDeliveryProvider, get_device_gateway, get_signer
-from .workflow import APPROVED_WAITING, EXPIRED, OTP_LOCKED_OUT, PENDING_REVIEW, PRESENCE_VERIFYING, REJECTED, TOKEN_ISSUED, validate_transition
+from .providers import GrantDeliveryFailed, MobileDeliveryProvider, get_device_gateway, get_signer
+from .workflow import ABORTED, ACTUATED, APPROVED_WAITING, EXPIRED, OTP_LOCKED_OUT, PENDING_REVIEW, PRESENCE_VERIFYING, REJECTED, TOKEN_ISSUED, validate_transition
+
+
+logger = logging.getLogger(__name__)
+
+# After a grant's own expiry, wait this long for the lock's accept/reject event before
+# closing the request as unconfirmed. Covers MQTT event latency without leaving the
+# app showing "waiting for the lock" until the 10-minute request window ends.
+GRANT_CONFIRMATION_GRACE = timedelta(seconds=15)
+
+# Lock rejection reasons that do not mean the grant failed. A QoS 1 redelivery of an
+# already-accepted grant is rejected as a replay; that must not abort the request.
+NON_TERMINAL_LOCK_REJECTIONS = {"replay"}
 
 
 class WorkflowError(ValueError):
@@ -51,15 +64,53 @@ def expire_unlock_request_if_needed(request_id):
     concurrent approval or presence attempt.
     """
     unlock_request = UnlockRequest.objects.select_for_update().get(id=request_id)
+    now = timezone.now()
     if (
         unlock_request.status in EXPIRABLE_REQUEST_STATUSES
         and unlock_request.expires_at
-        and timezone.now() >= unlock_request.expires_at
+        and now >= unlock_request.expires_at
     ):
         validate_transition(unlock_request.status, EXPIRED)
         unlock_request.status = EXPIRED
         unlock_request.save(update_fields=["status"])
         _audit(unlock_request.tenant, None, "unlock_request.expired", unlock_request.id, {})
+    elif unlock_request.status == TOKEN_ISSUED:
+        grant = SignedUnlockGrant.objects.filter(request=unlock_request).first()
+        if grant and grant.actuated_at is None and now >= grant.expires_at + GRANT_CONFIRMATION_GRACE:
+            # The broker accepted the grant but the lock never reported a result, so the
+            # grant can no longer be used. Close the request instead of implying success.
+            validate_transition(unlock_request.status, EXPIRED)
+            unlock_request.status = EXPIRED
+            unlock_request.save(update_fields=["status"])
+            _audit(unlock_request.tenant, None, "unlock_grant.unconfirmed", unlock_request.id, {"grant_id": str(grant.id)})
+    return unlock_request
+
+
+@transaction.atomic
+def record_lock_grant_result(locker, grant_id, accepted: bool, reason: str = ""):
+    """Apply the lock's verification result for a grant this backend published.
+
+    This status is informational: actuation authority remains the signed grant verified on
+    the lock. Results for unknown grants, or grants for a different locker, are ignored.
+    """
+    grant = SignedUnlockGrant.objects.select_for_update().filter(id=grant_id, locker=locker).first()
+    if not grant:
+        return None
+    unlock_request = UnlockRequest.objects.select_for_update().get(id=grant.request_id)
+    if accepted:
+        if grant.actuated_at is None:
+            grant.actuated_at = timezone.now()
+            grant.save(update_fields=["actuated_at"])
+        if unlock_request.status == TOKEN_ISSUED:
+            validate_transition(unlock_request.status, ACTUATED)
+            unlock_request.status = ACTUATED
+            unlock_request.save(update_fields=["status"])
+            _audit(unlock_request.tenant, None, "unlock_grant.actuated", unlock_request.id, {"grant_id": str(grant.id)})
+    elif unlock_request.status == TOKEN_ISSUED and grant.actuated_at is None and reason not in NON_TERMINAL_LOCK_REJECTIONS:
+        validate_transition(unlock_request.status, ABORTED)
+        unlock_request.status = ABORTED
+        unlock_request.save(update_fields=["status"])
+        _audit(unlock_request.tenant, None, "unlock_grant.rejected_by_lock", unlock_request.id, {"grant_id": str(grant.id), "reason": reason[:64]})
     return unlock_request
 
 
@@ -240,9 +291,15 @@ def maybe_issue_unlock_grant(request_id):
     }
     signed = get_signer().sign_unlock_grant(canonical_claims(claims))
     payload = build_signed_envelope(claims, signed.signature)
-    get_device_gateway().publish_signed_grant(
-        str(unlock_request.tenant_id), str(unlock_request.locker_id), claims["grant_id"], payload
-    )
+    try:
+        get_device_gateway().publish_signed_grant(
+            str(unlock_request.tenant_id), str(unlock_request.locker_id), claims["grant_id"], payload
+        )
+    except GrantDeliveryFailed as exc:
+        # The surrounding transaction rolls back, so the request is not marked as issued.
+        # Log metadata only: never the grant payload or signature.
+        logger.warning("Signed grant delivery failed for request %s: %s", unlock_request.id, exc)
+        raise
     grant = SignedUnlockGrant.objects.create(
         id=claims["grant_id"],
         request=unlock_request,

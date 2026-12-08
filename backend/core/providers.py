@@ -7,8 +7,10 @@ adapters are deliberately explicit and are never selected unless development opt
 import base64
 import hashlib
 import json
+import logging
 import secrets
 import ssl
+import threading
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -18,6 +20,9 @@ import jwt
 import paho.mqtt.client as mqtt
 from django.conf import settings
 from django.utils import timezone
+
+
+logger = logging.getLogger(__name__)
 
 
 class ProviderNotConfigured(RuntimeError):
@@ -227,8 +232,26 @@ class DevelopmentSigner(KmsSigner):
         return SignedGrant(settings.DEV_SIGNING_KEY_ID, signature)
 
 
+class GrantDeliveryFailed(ProviderNotConfigured):
+    """The broker did not confirm that a signed grant was accepted for the lock's command topic."""
+
+
+MQTT_CONNACK_TIMEOUT_SECONDS = 5
+MQTT_PUBACK_TIMEOUT_SECONDS = 5
+# MQTT 5 PUBACK 0x10: the broker accepted the message but no client is subscribed, so a
+# QoS 1 message to a clean-session lock is dropped. paho does not flag it as a failure.
+MQTT_REASON_NO_MATCHING_SUBSCRIBERS = 0x10
+
+
 class MqttDeviceGateway:
     def publish_signed_grant(self, tenant_id: str, locker_id: str, command_id: str, payload: bytes):
+        """Publish a signed grant and return only after the broker confirms it.
+
+        A queued-but-unacknowledged publish, a refused connection, a broker rejection such as
+        an ACL denial, and "no matching subscribers" (lock offline) all raise
+        ``GrantDeliveryFailed`` so the caller leaves the request locked instead of reporting
+        that a grant was issued.
+        """
         has_client_cert = bool(settings.MQTT_CLIENT_CERT_PATH and settings.MQTT_CLIENT_KEY_PATH)
         has_password = bool(settings.MQTT_USERNAME and settings.MQTT_PASSWORD)
         if not settings.MQTT_BROKER_URL or not (has_client_cert or has_password):
@@ -238,21 +261,48 @@ class MqttDeviceGateway:
         parsed = urllib.parse.urlparse(settings.MQTT_BROKER_URL)
         if parsed.scheme != "mqtts":
             raise ProviderNotConfigured("MQTT broker must use mqtts://")
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=settings.MQTT_CLIENT_ID, protocol=mqtt.MQTTv5)
+
+        connected = threading.Event()
+        outcome = {}
+
+        def on_connect(_client, _userdata, _flags, reason_code, _properties=None):
+            outcome["connack"] = reason_code
+            connected.set()
+
+        def on_publish(_client, _userdata, _mid, reason_code, _properties=None):
+            outcome["puback"] = reason_code
+
+        # A per-publish client ID keeps this short-lived connection from taking over the
+        # session of the long-running telemetry consumer if both share MQTT_CLIENT_ID.
+        client_id = f"{settings.MQTT_CLIENT_ID}-grant-{secrets.token_hex(6)}"
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id, protocol=mqtt.MQTTv5)
+        client.on_connect = on_connect
+        client.on_publish = on_publish
         try:
             client.tls_set(ca_certs=settings.MQTT_CA_CERT_PATH or None, certfile=settings.MQTT_CLIENT_CERT_PATH or None, keyfile=settings.MQTT_CLIENT_KEY_PATH or None, tls_version=ssl.PROTOCOL_TLS_CLIENT)
             if has_password:
                 client.username_pw_set(settings.MQTT_USERNAME, settings.MQTT_PASSWORD)
             client.connect(parsed.hostname, parsed.port or 8883, keepalive=30)
             client.loop_start()
+            if not connected.wait(MQTT_CONNACK_TIMEOUT_SECONDS):
+                raise GrantDeliveryFailed("MQTT broker did not acknowledge the connection")
+            if outcome["connack"].is_failure:
+                raise GrantDeliveryFailed(f"MQTT broker refused the connection: {outcome['connack']}")
+
             result = client.publish(f"locks/{tenant_id}/{locker_id}/commands", payload=payload, qos=1)
-            result.wait_for_publish(timeout=10)
-            if result.rc != mqtt.MQTT_ERR_SUCCESS:
-                raise ProviderNotConfigured(f"MQTT publish failed with code {result.rc}")
+            result.wait_for_publish(timeout=MQTT_PUBACK_TIMEOUT_SECONDS)
+            if not result.is_published():
+                raise GrantDeliveryFailed("MQTT broker did not acknowledge the signed grant")
+            puback = outcome.get("puback")
+            if puback is not None and puback.value == MQTT_REASON_NO_MATCHING_SUBSCRIBERS:
+                raise GrantDeliveryFailed("the lock is not connected to the MQTT broker; the signed grant was not delivered")
+            if puback is not None and puback.is_failure:
+                raise GrantDeliveryFailed(f"MQTT broker rejected the signed grant: {puback}")
+            logger.info("Signed grant %s accepted by MQTT broker for locker %s", command_id, locker_id)
         except ProviderNotConfigured:
             raise
         except Exception as exc:
-            raise ProviderNotConfigured(f"MQTT connection failed: {exc}") from exc
+            raise GrantDeliveryFailed(f"MQTT connection failed: {exc}") from exc
         finally:
             client.loop_stop()
             client.disconnect()

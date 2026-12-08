@@ -2,6 +2,7 @@ import json
 import ssl
 import time
 import urllib.parse
+import uuid
 from datetime import timedelta
 
 import paho.mqtt.client as mqtt
@@ -10,6 +11,10 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from core.models import AuditLogEntry, Locker, LockTelemetry, Tenant
+from core.services import record_lock_grant_result
+
+
+GRANT_RESULT_EVENTS = {"unlock_grant_accepted", "unlock_grant_rejected"}
 
 
 class Command(BaseCommand):
@@ -88,3 +93,18 @@ class Command(BaseCommand):
                 event_type=f"lock.{event_type}",
                 details={"locker_id": str(locker.id), "channel": channel},
             )
+            if event_type in GRANT_RESULT_EVENTS:
+                self._record_grant_result(locker, event_type, payload)
+
+    def _record_grant_result(self, locker, event_type, payload):
+        # Firmware only reports grant IDs it has authenticated by signature. Older firmware
+        # sends no grant_id; those events stay audit-only and the request times out instead.
+        grant_id = payload.get("grant_id")
+        if not isinstance(grant_id, str):
+            return
+        try:
+            grant_uuid = uuid.UUID(grant_id)
+        except ValueError:
+            return
+        reason = str(payload.get("reason", ""))[:64]
+        record_lock_grant_result(locker, grant_uuid, accepted=event_type == "unlock_grant_accepted", reason=reason)

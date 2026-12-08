@@ -140,6 +140,17 @@ TOKEN_ISSUED -> ACTUATED
 TOKEN_ISSUED -> EXPIRED
 ```
 
+`TOKEN_ISSUED` means the MQTT broker acknowledged the signed grant for the lock's command topic;
+it does not mean the lock opened. `ACTUATED` is set only when the lock reports
+`unlock_grant_accepted` for that grant, and `ABORTED` when it reports a rejection (see
+`DEVICE_MQTT_PROTOCOL.md`). If the lock reports nothing, the request moves to `EXPIRED` 15 seconds
+after the grant's own expiry. Clients must show "unlocked" only for `ACTUATED`.
+
+If signing or MQTT delivery fails, OTP verification and presence routes return HTTP 503 with
+`error_code` `grant_delivery_failed` (broker did not accept the grant, or the lock is offline) or
+`grant_provider_unavailable` (signer not configured). The OTP verification is rolled back, so the
+same code can be retried while the challenge is valid, and no attempt is consumed.
+
 Every transition is transactional, idempotent where appropriate, tenant-scoped, and recorded in
 the audit log. OTP verification and attempt increments must use a database row lock or equivalent
 atomic update.

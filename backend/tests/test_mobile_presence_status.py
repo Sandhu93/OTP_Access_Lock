@@ -11,7 +11,7 @@ from rest_framework.test import APIClient
 from core.demo_auth import issue_mobile_access_token
 from core.models import Device, EnrolledUser, Locker, LockerEnrollment, OtpChallenge, PresenceSession, Site, Tenant, UnlockRequest
 from core.otp import encrypt_otp
-from core.providers import ProviderNotConfigured
+from core.providers import GrantDeliveryFailed, ProviderNotConfigured
 
 
 TEST_SIGNING_KEY = "test-signing-key-that-is-long-enough-000"
@@ -179,7 +179,14 @@ def test_second_party_cannot_fetch_otp_until_both_people_have_fresh_presence():
 
 @pytest.mark.django_db
 @override_settings(AUTH_MODE="password_demo", DEMO_AUTH_SIGNING_KEY=TEST_SIGNING_KEY)
-def test_otp_verify_reports_unconfigured_grant_provider_without_consuming_attempt():
+@pytest.mark.parametrize(
+    ("provider_error", "error_code", "detail_fragment"),
+    [
+        (ProviderNotConfigured("internal provider detail"), "grant_provider_unavailable", "locker remains locked"),
+        (GrantDeliveryFailed("internal provider detail"), "grant_delivery_failed", "remains locked"),
+    ],
+)
+def test_otp_verify_reports_grant_failure_without_consuming_attempt(provider_error, error_code, detail_fragment):
     tenant = Tenant.objects.create(name="Grant provider tenant", slug="grant-provider-tenant")
     site = Site.objects.create(tenant=tenant, name="Grant provider site")
     locker = Locker.objects.create(tenant=tenant, site=site, name="Grant provider locker", hardware_id="LOCK-GRANT-PROVIDER")
@@ -216,7 +223,7 @@ def test_otp_verify_reports_unconfigured_grant_provider_without_consuming_attemp
             last_heartbeat_at=now,
         )
 
-    with patch("core.mobile_views.verify_otp_challenge", side_effect=ProviderNotConfigured("internal provider detail")):
+    with patch("core.mobile_views.verify_otp_challenge", side_effect=provider_error):
         response = mobile_client(second_party, second_device).post(
             f"/api/v1/mobile/otp-challenges/{challenge.id}/verify",
             {"otp": "123456"},
@@ -224,8 +231,8 @@ def test_otp_verify_reports_unconfigured_grant_provider_without_consuming_attemp
         )
 
     assert response.status_code == 503
-    assert response.json()["error_code"] == "grant_provider_unavailable"
-    assert "locker remains locked" in response.json()["detail"]
+    assert response.json()["error_code"] == error_code
+    assert detail_fragment in response.json()["detail"]
     assert "internal provider detail" not in response.json()["detail"]
     challenge.refresh_from_db()
     unlock_request.refresh_from_db()
