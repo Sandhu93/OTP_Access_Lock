@@ -36,14 +36,32 @@ static char s_wifi_ssid[33];
 static char s_wifi_password[65];
 static uint8_t s_command_buffer[COMMAND_BUFFER_SIZE];
 static size_t s_command_length;
+static size_t s_command_expected_length;
+static int s_commands_subscription_msg_id;
 
-static void publish_event(const char *event_type, const char *reason)
+/*
+ * Grant results carry the grant and request IDs only when the verifier authenticated them,
+ * so the backend can mark the matching request actuated or aborted. The IDs are restricted
+ * to [0-9A-Za-z-] by the verifier and need no JSON escaping.
+ */
+static void publish_grant_event(const char *event_type, const char *reason,
+                                const grant_verify_details_t *details)
 {
-    if (!s_mqtt_connected) return;
-    char payload[256];
-    const int length = snprintf(payload, sizeof(payload),
-                                "{\"event_type\":\"%s\",\"reason\":\"%s\"}",
-                                event_type, reason != NULL ? reason : "");
+    if (!s_mqtt_connected) {
+        ESP_LOGW(TAG, "Cannot report %s: MQTT is disconnected", event_type);
+        return;
+    }
+    char payload[384];
+    int length;
+    if (details != NULL && details->authenticated) {
+        length = snprintf(payload, sizeof(payload),
+                          "{\"event_type\":\"%s\",\"reason\":\"%s\",\"grant_id\":\"%s\",\"request_id\":\"%s\"}",
+                          event_type, reason != NULL ? reason : "", details->grant_id, details->request_id);
+    } else {
+        length = snprintf(payload, sizeof(payload),
+                          "{\"event_type\":\"%s\",\"reason\":\"%s\"}",
+                          event_type, reason != NULL ? reason : "");
+    }
     if (length > 0 && (size_t)length < sizeof(payload)) {
         esp_mqtt_client_publish(s_mqtt_client, s_events_topic, payload, length, 1, 0);
     }
@@ -66,14 +84,20 @@ static void process_command(void)
 {
     if (s_command_length == 0) return;
     const int64_t now_epoch = (int64_t)time(NULL);
-    const grant_verify_result_t result = grant_verifier_verify(s_lock_context, s_command_buffer, s_command_length, now_epoch);
+    grant_verify_details_t details;
+    const grant_verify_result_t result =
+        grant_verifier_verify(s_lock_context, s_command_buffer, s_command_length, now_epoch, &details);
     if (result == GRANT_VERIFY_OK) {
-        publish_event("unlock_grant_accepted", "signature_and_claims_valid");
+        ESP_LOGI(TAG, "MQTT unlock grant verified; invoking actuator callback");
+        /* Actuate before reporting so a slow or failed event publish cannot delay the unlock. */
         if (s_actuate_callback != NULL) s_actuate_callback();
+        publish_grant_event("unlock_grant_accepted", "signature_and_claims_valid", &details);
     } else {
-        publish_event("unlock_grant_rejected", grant_verify_result_name(result));
+        ESP_LOGW(TAG, "MQTT unlock grant rejected: %s", grant_verify_result_name(result));
+        publish_grant_event("unlock_grant_rejected", grant_verify_result_name(result), &details);
     }
     s_command_length = 0;
+    s_command_expected_length = 0;
 }
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
@@ -84,26 +108,84 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED:
         s_mqtt_connected = true;
-        esp_mqtt_client_subscribe(event->client, s_commands_topic, 1);
+        s_commands_subscription_msg_id = esp_mqtt_client_subscribe(event->client, s_commands_topic, 1);
+        if (s_commands_subscription_msg_id < 0) {
+            ESP_LOGE(TAG, "MQTT subscribe request failed: topic=%s msg_id=%d", s_commands_topic, s_commands_subscription_msg_id);
+        } else {
+            ESP_LOGI(TAG, "MQTT subscribe requested: topic=%s qos=1 msg_id=%d; waiting for broker acknowledgement",
+                     s_commands_topic, s_commands_subscription_msg_id);
+        }
         publish_telemetry();
-        ESP_LOGI(TAG, "MQTT connected and subscribed to lock command topic");
+        ESP_LOGI(TAG, "MQTT connected; command delivery is not ready until SUBACK succeeds");
         break;
     case MQTT_EVENT_DISCONNECTED:
         s_mqtt_connected = false;
+        s_commands_subscription_msg_id = 0;
         ESP_LOGW(TAG, "MQTT disconnected; lock remains fail-closed");
         break;
+    case MQTT_EVENT_SUBSCRIBED: {
+        const int granted_qos = event->data != NULL && event->data_len > 0
+                                    ? (int)(uint8_t)event->data[0]
+                                    : -1;
+        const bool message_id_matches = event->msg_id == s_commands_subscription_msg_id;
+        const bool rejected = !message_id_matches || granted_qos < 0 || granted_qos >= 0x80 ||
+                              (event->error_handle != NULL &&
+                               event->error_handle->error_type == MQTT_ERROR_TYPE_SUBSCRIBE_FAILED);
+        if (!message_id_matches) {
+            ESP_LOGW(TAG, "MQTT SUBACK message id mismatch: topic=%s expected=%d received=%d",
+                     s_commands_topic, s_commands_subscription_msg_id, event->msg_id);
+        }
+        if (rejected) {
+            ESP_LOGE(TAG, "MQTT command subscription rejected: topic=%s msg_id=%d granted_qos=0x%02X error_type=%d",
+                     s_commands_topic, event->msg_id,
+                     (unsigned)(granted_qos < 0 ? 0xFF : granted_qos),
+                     event->error_handle != NULL ? (int)event->error_handle->error_type : -1);
+        } else {
+            ESP_LOGI(TAG, "MQTT command subscription acknowledged: topic=%s msg_id=%d granted_qos=%d",
+                     s_commands_topic, event->msg_id, granted_qos);
+        }
+        break;
+    }
     case MQTT_EVENT_DATA:
-        if (event->topic_len != (int)strlen(s_commands_topic) ||
-            memcmp(event->topic, s_commands_topic, event->topic_len) != 0 ||
-            event->total_data_len > COMMAND_BUFFER_SIZE ||
-            event->current_data_offset + event->data_len > COMMAND_BUFFER_SIZE) {
+        if (event->current_data_offset == 0) {
             s_command_length = 0;
+            s_command_expected_length = 0;
+            if (event->topic == NULL || event->topic_len != (int)strlen(s_commands_topic) ||
+                memcmp(event->topic, s_commands_topic, event->topic_len) != 0) {
+                ESP_LOGW(TAG, "Ignoring MQTT message on unexpected topic: received=%.*s expected=%s",
+                         event->topic_len > 0 && event->topic != NULL ? event->topic_len : 0,
+                         event->topic != NULL ? event->topic : "", s_commands_topic);
+                break;
+            }
+            if (event->total_data_len <= 0 || event->total_data_len > COMMAND_BUFFER_SIZE) {
+                ESP_LOGE(TAG, "Ignoring MQTT command with invalid payload size: topic=%s bytes=%d limit=%d",
+                         s_commands_topic, event->total_data_len, COMMAND_BUFFER_SIZE);
+                break;
+            }
+            s_command_expected_length = (size_t)event->total_data_len;
+            ESP_LOGI(TAG, "MQTT command received: topic=%s bytes=%d qos=%d retain=%d dup=%d",
+                     s_commands_topic, event->total_data_len, event->qos, event->retain, event->dup);
+        } else if (event->current_data_offset != (int)s_command_length ||
+                   event->total_data_len <= 0 ||
+                   (size_t)event->total_data_len != s_command_expected_length) {
+            ESP_LOGE(TAG, "MQTT command fragments out of order: offset=%d received=%d expected_offset=%zu total=%d expected_total=%zu",
+                     event->current_data_offset, event->data_len, s_command_length,
+                     event->total_data_len, s_command_expected_length);
+            s_command_length = 0;
+            s_command_expected_length = 0;
             break;
         }
-        if (event->current_data_offset == 0) s_command_length = 0;
+        if (event->data == NULL || event->data_len <= 0 ||
+            (size_t)event->current_data_offset + (size_t)event->data_len > s_command_expected_length) {
+            ESP_LOGE(TAG, "Ignoring invalid MQTT command fragment: offset=%d bytes=%d expected_total=%zu",
+                     event->current_data_offset, event->data_len, s_command_expected_length);
+            s_command_length = 0;
+            s_command_expected_length = 0;
+            break;
+        }
         memcpy(&s_command_buffer[event->current_data_offset], event->data, event->data_len);
         s_command_length = event->current_data_offset + event->data_len;
-        if (s_command_length == (size_t)event->total_data_len) process_command();
+        if (s_command_length == s_command_expected_length) process_command();
         break;
     default:
         break;

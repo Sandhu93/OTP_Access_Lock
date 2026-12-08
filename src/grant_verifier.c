@@ -1,5 +1,6 @@
 #include "grant_verifier.h"
 
+#include <ctype.h>
 #include <string.h>
 
 #include "cJSON.h"
@@ -10,6 +11,15 @@
 static const char *TAG = "GRANT_VERIFY";
 static char s_last_nonce[96];
 static bool s_psa_initialized;
+
+/*
+ * The lock and the backend are synchronized to different NTP sources and timestamps are
+ * truncated to whole seconds, so a fresh grant can appear to be issued slightly in the
+ * future. Expiry itself is never extended; the lifetime cap keeps the tolerance from
+ * admitting long-lived grants.
+ */
+#define GRANT_CLOCK_SKEW_SECONDS 30
+#define GRANT_MAX_LIFETIME_SECONDS 120
 
 static bool json_string_equals(const cJSON *object, const char *name, const char *expected)
 {
@@ -102,11 +112,29 @@ static bool signature_matches(const char *claims, const char *signature)
     return verify_status == PSA_SUCCESS;
 }
 
+/* Accept only [0-9A-Za-z-] so an identifier can be echoed in a JSON event without escaping. */
+static bool copy_identifier(char *out, size_t out_len, const char *value)
+{
+    if (out == NULL || value == NULL) return false;
+    const size_t len = strlen(value);
+    if (len == 0 || len >= out_len) return false;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = (unsigned char)value[i];
+        if (!isalnum(c) && c != '-') return false;
+    }
+    memcpy(out, value, len + 1U);
+    return true;
+}
+
 grant_verify_result_t grant_verifier_verify(const lock_logic_context_t *lock_context,
                                             const uint8_t *payload,
                                             size_t payload_len,
-                                            int64_t now_epoch)
+                                            int64_t now_epoch,
+                                            grant_verify_details_t *details)
 {
+    if (details != NULL) {
+        memset(details, 0, sizeof(*details));
+    }
     if (lock_context == NULL || payload == NULL || payload_len == 0 || payload_len > 4096) {
         return GRANT_VERIFY_BAD_PAYLOAD;
     }
@@ -116,6 +144,13 @@ grant_verify_result_t grant_verifier_verify(const lock_logic_context_t *lock_con
     const char *signature = json_string(envelope, "signature");
     grant_verify_result_t result = GRANT_VERIFY_BAD_PAYLOAD;
     char *claims = NULL;
+    const char *grant_id = NULL;
+    const char *request_id = NULL;
+    const char *nonce = NULL;
+    int64_t issued_at = 0;
+    int64_t expires_at = 0;
+    const cJSON *presence = NULL;
+    cJSON *presence_id = NULL;
 
     if (!cJSON_IsObject(grant) || !json_string_equals(envelope, "algorithm", "ES256") || signature == NULL) {
         goto cleanup;
@@ -127,15 +162,36 @@ grant_verify_result_t grant_verifier_verify(const lock_logic_context_t *lock_con
         goto cleanup;
     }
 
-    const char *grant_id = json_string(grant, "grant_id");
-    const char *request_id = json_string(grant, "request_id");
-    const char *nonce = json_string(grant, "nonce");
-    int64_t issued_at = 0;
-    int64_t expires_at = 0;
+    grant_id = json_string(grant, "grant_id");
+    request_id = json_string(grant, "request_id");
+    nonce = json_string(grant, "nonce");
     if (grant_id == NULL || request_id == NULL || nonce == NULL || strlen(grant_id) == 0 ||
         strlen(request_id) == 0 || strlen(nonce) == 0 || !json_integer(grant, "issued_at", &issued_at) ||
-        !json_integer(grant, "expires_at", &expires_at) || expires_at <= issued_at || now_epoch < issued_at ||
-        now_epoch >= expires_at || issued_at > now_epoch + 30) {
+        !json_integer(grant, "expires_at", &expires_at)) {
+        result = GRANT_VERIFY_BAD_PAYLOAD;
+        goto cleanup;
+    }
+
+    /* Authenticate before evaluating any claim, so every later result refers to a grant
+     * the backend actually signed and can be reported back with its identifiers. */
+    claims = cJSON_PrintUnformatted(grant);
+    if (claims == NULL || !signature_matches(claims, signature)) {
+        result = GRANT_VERIFY_BAD_SIGNATURE;
+        goto cleanup;
+    }
+    if (details != NULL) {
+        details->authenticated =
+            copy_identifier(details->grant_id, sizeof(details->grant_id), grant_id) &&
+            copy_identifier(details->request_id, sizeof(details->request_id), request_id);
+        if (!details->authenticated) {
+            memset(details, 0, sizeof(*details));
+        }
+    }
+
+    if (expires_at <= issued_at || expires_at - issued_at > GRANT_MAX_LIFETIME_SECONDS ||
+        issued_at > now_epoch + GRANT_CLOCK_SKEW_SECONDS || now_epoch >= expires_at) {
+        ESP_LOGW(TAG, "grant time window rejected: now=%lld issued_at=%lld expires_at=%lld",
+                 (long long)now_epoch, (long long)issued_at, (long long)expires_at);
         result = GRANT_VERIFY_EXPIRED;
         goto cleanup;
     }
@@ -144,12 +200,11 @@ grant_verify_result_t grant_verifier_verify(const lock_logic_context_t *lock_con
         goto cleanup;
     }
 
-    const cJSON *presence = cJSON_GetObjectItemCaseSensitive(grant, "required_presence_ids");
+    presence = cJSON_GetObjectItemCaseSensitive(grant, "required_presence_ids");
     if (!cJSON_IsArray(presence) || cJSON_GetArraySize(presence) < 2 || cJSON_GetArraySize(presence) > LOCK_LOGIC_MAX_SESSIONS) {
         result = GRANT_VERIFY_PRESENCE;
         goto cleanup;
     }
-    cJSON *presence_id = NULL;
     cJSON_ArrayForEach(presence_id, presence) {
         if (!cJSON_IsString(presence_id) || !lock_logic_has_session_identifier(lock_context, presence_id->valuestring)) {
             result = GRANT_VERIFY_PRESENCE;
@@ -157,11 +212,6 @@ grant_verify_result_t grant_verifier_verify(const lock_logic_context_t *lock_con
         }
     }
 
-    claims = cJSON_PrintUnformatted(grant);
-    if (claims == NULL || !signature_matches(claims, signature)) {
-        result = GRANT_VERIFY_BAD_SIGNATURE;
-        goto cleanup;
-    }
     strncpy(s_last_nonce, nonce, sizeof(s_last_nonce) - 1U);
     s_last_nonce[sizeof(s_last_nonce) - 1U] = '\0';
     result = GRANT_VERIFY_OK;
