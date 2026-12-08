@@ -30,6 +30,7 @@ import {
 } from './ui/DesignSystem';
 
 const {LOCK_DEVICE_NAME, SESSION_ROLES} = require('./ble/lockProtocol');
+const {requestOutcome} = require('./flow/requestStatus');
 const LOCKER_ID = 'acba64a7-bbd9-46a8-afe2-0fe155d70ad3';
 const {AccessLockSecureStore} = NativeModules;
 const SAVED_CREDENTIALS_KEY = 'access_lock_saved_demo_credentials';
@@ -46,6 +47,8 @@ const FAILURE_COPY = {
   otpLockedOut: ['OTP locked out', 'Too many incorrect codes were entered. The administrator has been alerted.', 'Back to Lockers'],
   authorizationDenied: ['Authorization denied', 'The backend did not issue authorization for this request.', 'Back to Lockers'],
   lockerResetCancelled: ['Request cancelled', 'This access request is no longer active.', 'Back to Lockers'],
+  lockRejected: ['Locker did not unlock', 'The locker rejected the authorization, so it stayed locked. Ask the administrator to check the locker.', 'Start again'],
+  lockNotConfirmed: ['Locker did not confirm', 'The authorization was sent, but the locker never confirmed it. Treat the locker as locked and check it before starting again.', 'Start again'],
 };
 
 function isLiveApprovedRequest(request) {
@@ -315,13 +318,18 @@ function WaitingReviewScreen({ble, request, api, onCancel, onApproved, onSuccess
     if (!request?.id) return undefined;
     let active = true;
     let timer;
+    let previousStatus = request.status;
     const poll = async () => {
       try {
         const next = await api.getUnlockRequest(request.id);
         if (!active) return;
-        if (next.status === 'approved_waiting_second_party') callbacks.current.onApproved(next);
-        if (next.status === 'token_issued') callbacks.current.onSuccess(next);
-        if (['rejected', 'expired', 'aborted', 'otp_locked_out'].includes(next.status)) callbacks.current.onFailure(next.status === 'rejected' ? 'adminRejected' : 'requestExpired');
+        const outcome = requestOutcome(next.status, previousStatus);
+        previousStatus = next.status;
+        // Anything past review, including a grant awaiting the locker's confirmation, is
+        // followed on the approved screen; it never jumps straight to "unlocked".
+        if (outcome.kind === 'approved' || outcome.kind === 'awaitingLock') callbacks.current.onApproved(next);
+        else if (outcome.kind === 'success') callbacks.current.onSuccess(next);
+        else if (outcome.kind === 'failure') callbacks.current.onFailure(outcome.failureType);
       } catch (error) {
         if (active && [401, 403].includes(error.status)) callbacks.current.onFailure('backendUnavailable');
       }
@@ -345,19 +353,24 @@ function WaitingReviewScreen({ble, request, api, onCancel, onApproved, onSuccess
 
 function ApprovedWaitingScreen({ble, request, api, onCancel, onSuccess, onFailure}) {
   const [presence, setPresence] = useState(request?.presence || {});
+  const [awaitingLock, setAwaitingLock] = useState(request?.status === 'token_issued');
   const callbacks = useLatest({onSuccess, onFailure});
   useEffect(() => {
     if (!request?.id) return undefined;
     let active = true;
     let timer;
+    let previousStatus = request.status;
     const poll = async () => {
       try {
         const next = await api.getUnlockRequest(request.id);
         if (!active) return;
         const nextPresence = next.presence || {};
         setPresence(previous => previous.requester_connected === nextPresence.requester_connected && previous.second_party_connected === nextPresence.second_party_connected ? previous : nextPresence);
-        if (next.status === 'token_issued') callbacks.current.onSuccess(next);
-        if (['rejected', 'expired', 'aborted', 'otp_locked_out'].includes(next.status)) callbacks.current.onFailure(next.status === 'rejected' ? 'adminRejected' : 'requestExpired');
+        const outcome = requestOutcome(next.status, previousStatus);
+        previousStatus = next.status;
+        setAwaitingLock(outcome.kind === 'awaitingLock');
+        if (outcome.kind === 'success') callbacks.current.onSuccess(next);
+        else if (outcome.kind === 'failure') callbacks.current.onFailure(outcome.failureType);
       } catch (error) { if (active && [401, 403].includes(error.status)) callbacks.current.onFailure('backendUnavailable'); }
       if (active) timer = setTimeout(poll, 2500);
     };
@@ -367,7 +380,9 @@ function ApprovedWaitingScreen({ble, request, api, onCancel, onSuccess, onFailur
   return (
     <Screen>
       <TopBar title="Active request" centered eyebrow="Request approved" tone="success" />
-      <PageTitle title="Waiting for the second person" subtitle="An eligible enrolled person must connect to the same locker and confirm their presence." tone="success" />
+      {awaitingLock
+        ? <PageTitle title="Waiting for the locker" subtitle="Authorization was sent to the locker. It stays locked until the locker confirms the signed grant." tone="amber" />
+        : <PageTitle title="Waiting for the second person" subtitle="An eligible enrolled person must connect to the same locker and confirm their presence." tone="success" />}
       <Card><Text style={styles.cardTitle}>Vault Locker 01</Text><Text style={styles.muted}>Kochi Branch · Basement Vault</Text><View style={styles.divider} /><Row label="Your connection" value={ble.connected ? 'Connected' : 'Disconnected'} tone={ble.connected ? 'success' : 'amber'} /><Row label="Second person" value={presence.second_party_connected ? 'Connected' : 'Not yet connected'} tone={presence.second_party_connected ? 'success' : 'amber'} /><Row label="Request window" value="01:00 remaining" tone="amber" /></Card>
       <Banner tone="accent" text="Keep this phone connected and remain with the locker until the second person arrives." />
       <Button label="Cancel request" onPress={onCancel} variant="secondary" />
@@ -518,29 +533,38 @@ function OtpScreen({ble, api, request, onBack, onSuccess, onFailure}) {
 
 function VerificationScreen({api, request, onSuccess, onFailure}) {
   const [presence, setPresence] = useState({});
+  const [awaitingLock, setAwaitingLock] = useState(request?.status === 'token_issued');
   const callbacks = useLatest({onSuccess, onFailure});
   useEffect(() => {
     let active = true;
     let timer;
+    let previousStatus = request.status;
     const poll = async () => {
       try {
         const next = await api.getUnlockRequest(request.id);
         if (!active) return;
         const nextPresence = next.presence || {};
         setPresence(previous => previous.requester_connected === nextPresence.requester_connected && previous.second_party_connected === nextPresence.second_party_connected ? previous : nextPresence);
-        if (next.status === 'token_issued') callbacks.current.onSuccess(next);
-        if (['rejected', 'expired', 'aborted', 'otp_locked_out'].includes(next.status)) callbacks.current.onFailure(next.status === 'rejected' ? 'adminRejected' : 'requestExpired');
+        const outcome = requestOutcome(next.status, previousStatus);
+        previousStatus = next.status;
+        setAwaitingLock(outcome.kind === 'awaitingLock');
+        if (outcome.kind === 'success') callbacks.current.onSuccess(next);
+        else if (outcome.kind === 'failure') callbacks.current.onFailure(outcome.failureType);
       } catch (error) {if (active && [401, 403].includes(error.status)) callbacks.current.onFailure('backendUnavailable');}
       if (active) timer = setTimeout(poll, 2000);
     };
     poll();
     return () => {active = false; clearTimeout(timer);};
   }, [api, request?.id, callbacks]);
-  return <Screen><TopBar title="Verifying access" centered eyebrow="Final authorization" tone="amber" /><View style={styles.verificationHero}><ActivityIndicator size="large" color={colors.accent} /><Text style={styles.pageHeading}>Verifying both people</Text><Text style={styles.pageSubtitle}>The authorization service is checking both active sessions before issuing a signed token.</Text></View><Card><Row label="Person A" value={presence.requester_connected ? 'Connected' : 'Waiting for heartbeat'} tone={presence.requester_connected ? 'success' : 'amber'} /><Row label="Person B" value={presence.second_party_connected ? 'Connected' : 'Waiting for heartbeat'} tone={presence.second_party_connected ? 'success' : 'amber'} /><Row label="Locker" value="Still locked" /></Card><Banner tone="accent" text="Bluetooth presence is only supporting evidence. The backend must authorize the action." /></Screen>;
+  const heading = awaitingLock ? 'Waiting for the locker' : 'Verifying both people';
+  const subtitle = awaitingLock
+    ? 'Authorization was sent to the locker. It stays locked until the locker confirms the signed grant.'
+    : 'The authorization service is checking both active sessions before issuing a signed token.';
+  return <Screen><TopBar title="Verifying access" centered eyebrow="Final authorization" tone="amber" /><View style={styles.verificationHero}><ActivityIndicator size="large" color={colors.accent} /><Text style={styles.pageHeading}>{heading}</Text><Text style={styles.pageSubtitle}>{subtitle}</Text></View><Card><Row label="Person A" value={presence.requester_connected ? 'Connected' : 'Waiting for heartbeat'} tone={presence.requester_connected ? 'success' : 'amber'} /><Row label="Person B" value={presence.second_party_connected ? 'Connected' : 'Waiting for heartbeat'} tone={presence.second_party_connected ? 'success' : 'amber'} /><Row label="Locker" value={awaitingLock ? 'Awaiting confirmation' : 'Still locked'} /></Card><Banner tone="accent" text="Bluetooth presence is only supporting evidence. The backend must authorize the action." /></Screen>;
 }
 
 function SuccessScreen({request, onFinish}) {
-  return <Screen><TopBar title="Access authorized" centered eyebrow="Authorization complete" tone="success" /><View style={styles.successHero}><Text style={styles.successMark}>✓</Text><Text style={styles.pageHeading}>Signed grant delivered</Text><Text style={styles.pageSubtitle}>Both required people were confirmed by the backend.</Text></View><Card><Row label="Locker" value="Grant sent to ESP32" tone="success" /><Row label="Authorization" value="Backend-signed ES256 grant" /><Row label="Reference" value={request?.id || 'Unavailable'} /></Card><Banner tone="success" text="The ESP32 validates the grant before activating its LED actuator. The lock remains closed if validation fails." /><Button label="Finish" onPress={onFinish} style={styles.pageButton} /></Screen>;
+  return <Screen><TopBar title="Locker unlocked" centered eyebrow="Unlock confirmed" tone="success" /><View style={styles.successHero}><Text style={styles.successMark}>✓</Text><Text style={styles.pageHeading}>Locker unlocked</Text><Text style={styles.pageSubtitle}>The locker verified the backend-signed grant and unlocked.</Text></View><Card><Row label="Locker" value="Unlocked (confirmed by locker)" tone="success" /><Row label="Authorization" value="Backend-signed ES256 grant" /><Row label="Reference" value={request?.id || 'Unavailable'} /></Card><Banner tone="success" text="The locker relocks automatically after 10 seconds." /><Button label="Finish" onPress={onFinish} style={styles.pageButton} /></Screen>;
 }
 
 function FailureScreen({type, onPrimary, onBack}) {
