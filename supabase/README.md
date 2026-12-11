@@ -8,6 +8,7 @@ does, as the `access_lock_api` role.
 ```text
 migrations/20261208100000_access_lock_schema.sql    tables, constraints, state machine, audit chain
 migrations/20261208100100_access_lock_security.sql  api role, privileges, row-level security
+migrations/20261209100000_grant_delivery_attempts.sql  grant recorded before publishing; retryable attempts
 seed.sql                                            demo tenant, locker, Person A and Person B
 tests/                                              pytest suite run against a throwaway Postgres
 ```
@@ -38,7 +39,8 @@ each file in this order:
 
 1. `migrations/20261208100000_access_lock_schema.sql`
 2. `migrations/20261208100100_access_lock_security.sql`
-3. `seed.sql`
+3. `migrations/20261209100000_grant_delivery_attempts.sql`
+4. `seed.sql`
 
 **Supabase CLI.** Run these commands:
 
@@ -116,7 +118,8 @@ Free projects pause after about a week with no activity. Resume them from the Su
 
 The tests start a private Postgres 16 with `pgserver`, so they need no Docker and no cloud project.
 They add a small stand-in for Supabase's `auth` schema and roles, apply the migrations and the seed,
-and run each test in a transaction that is rolled back.
+and run each test in a transaction that is rolled back. The Worker tests (`worker/`) reuse the same throwaway database through
+`serve_test_db.py`.
 
 ```bash
 python -m venv .venv && .venv/Scripts/activate   # macOS/Linux: source .venv/bin/activate

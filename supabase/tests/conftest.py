@@ -10,18 +10,12 @@ shim stands in for them here. Each test runs inside one transaction that is roll
 
 from __future__ import annotations
 
-import os
 import secrets
-import tempfile
-from pathlib import Path
 
 import psycopg
 import pytest
-from psycopg import sql
 
-SUPABASE_DIR = Path(__file__).resolve().parents[1]
-MIGRATIONS = sorted((SUPABASE_DIR / "migrations").glob("*.sql"))
-SEED = SUPABASE_DIR / "seed.sql"
+from testdb import SEED, create_database, drop_database, start_server
 
 TENANT_ID = "28d603d7-2164-4ab3-adb6-0d53334e98e6"
 LOCKER_ID = "acba64a7-bbd9-46a8-afe2-0fe155d70ad3"
@@ -29,51 +23,14 @@ SITE_ID = "6f0c0a52-5d1e-4a43-9a51-3c2f8d9e0b11"
 PERSON_A = "0b8f3c1e-7a2d-4e6b-9c1a-00000000a001"
 PERSON_B = "0b8f3c1e-7a2d-4e6b-9c1a-00000000b001"
 
-SUPABASE_SHIM = """
-do $$
-declare r text;
-begin
-  foreach r in array array['anon', 'authenticated', 'service_role'] loop
-    if not exists (select 1 from pg_roles where rolname = r) then
-      execute format('create role %I nologin', r);
-    end if;
-  end loop;
-end $$;
-create schema if not exists auth;
-create table if not exists auth.users (id uuid primary key, email text);
-"""
-
-
-def _admin_url() -> tuple[str, object | None]:
-    configured = os.environ.get("ACCESS_LOCK_TEST_ADMIN_URL")
-    if configured:
-        return configured, None
-    import pgserver  # imported lazily so an external server needs no pgserver install
-
-    data_dir = Path(tempfile.mkdtemp(prefix="access-lock-pg-"))
-    server = pgserver.get_server(str(data_dir), cleanup_mode="delete")
-    return server.get_uri(), server
-
-
-def _with_database(url: str, dbname: str) -> str:
-    return psycopg.conninfo.make_conninfo(url, dbname=dbname)
-
 
 @pytest.fixture(scope="session")
 def database_url():
-    admin_url, server = _admin_url()
+    admin_url, server = start_server()
     dbname = f"access_lock_test_{secrets.token_hex(4)}"
-    with psycopg.connect(admin_url, autocommit=True) as admin:
-        admin.execute(sql.SQL("create database {}").format(sql.Identifier(dbname)))
-    url = _with_database(admin_url, dbname)
-    with psycopg.connect(url, autocommit=True) as conn:
-        conn.execute(SUPABASE_SHIM)
-        for migration in MIGRATIONS:
-            conn.execute(migration.read_text(encoding="utf-8"))
-        conn.execute(SEED.read_text(encoding="utf-8"))
+    url = create_database(admin_url, dbname)
     yield url
-    with psycopg.connect(admin_url, autocommit=True) as admin:
-        admin.execute(sql.SQL("drop database {} with (force)").format(sql.Identifier(dbname)))
+    drop_database(admin_url, dbname)
     if server is not None:
         server.cleanup()
 

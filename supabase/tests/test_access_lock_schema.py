@@ -543,3 +543,34 @@ def test_audit_chain_detects_tampering(conn):
         (TENANT_ID,),
     )
     assert scalar(conn, "select access_lock.first_broken_audit_seq(%s)", (TENANT_ID,)) == 2
+
+
+# --- Grant delivery attempts -----------------------------------------------------------------
+
+GRANT_ATTEMPT = (
+    "insert into access_lock.signed_unlock_grants "
+    "(tenant_id, request_id, locker_id, key_id, nonce, issued_at, expires_at, published_at, failed_at) "
+    "values (%s, %s, %s, 'worker-v1', %s, now(), now() + interval '45 seconds', %s, %s) returning id"
+)
+
+
+def test_failed_grant_attempts_can_be_retried(conn):
+    request_id = create_request(conn)
+    scalar(conn, GRANT_ATTEMPT, (TENANT_ID, request_id, LOCKER_ID, uuid.uuid4().hex, None, "now"))
+    scalar(conn, GRANT_ATTEMPT, (TENANT_ID, request_id, LOCKER_ID, uuid.uuid4().hex, "now", None))
+    assert scalar(conn, "select count(*) from access_lock.signed_unlock_grants where request_id = %s", (request_id,)) == 2
+
+
+def test_only_one_published_grant_per_request(conn):
+    request_id = create_request(conn)
+    scalar(conn, GRANT_ATTEMPT, (TENANT_ID, request_id, LOCKER_ID, uuid.uuid4().hex, "now", None))
+    expect_error(
+        conn, errors.UniqueViolation, GRANT_ATTEMPT, (TENANT_ID, request_id, LOCKER_ID, uuid.uuid4().hex, "now", None)
+    )
+
+
+def test_grant_attempt_cannot_be_both_published_and_failed(conn):
+    request_id = create_request(conn)
+    expect_error(
+        conn, errors.CheckViolation, GRANT_ATTEMPT, (TENANT_ID, request_id, LOCKER_ID, uuid.uuid4().hex, "now", "now")
+    )
