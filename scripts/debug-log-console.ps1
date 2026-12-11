@@ -1,5 +1,5 @@
 param(
-  [ValidateSet('start', 'phone', 'docker', 'esp32')]
+  [ValidateSet('start', 'phone', 'esp32')]
   [string]$Mode = 'start',
   [string]$PhoneA,
   [string]$PhoneB,
@@ -21,22 +21,35 @@ function Resolve-PowerShell {
   return (Get-Command powershell.exe -ErrorAction Stop).Source
 }
 
-function Add-LogHeader([string]$Path, [string]$Title) {
-  Add-Content -LiteralPath $Path -Value "`r`n===== $Title | $(Get-Date -Format o) =====" -Encoding utf8
+function New-LogWriter([string]$Path, [string]$Title) {
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+  $writer = [System.IO.StreamWriter]::new($Path, $true, [System.Text.UTF8Encoding]::new($false))
+  $writer.WriteLine("`r`n===== $Title | $(Get-Date -Format o) =====")
+  $writer.Flush()
+  return ,$writer
+}
+
+function Write-LogLine([System.IO.StreamWriter]$Writer, [string]$Line) {
+  $Writer.WriteLine($Line)
+  $Writer.Flush()
+  Write-Host $Line
 }
 
 function Write-StreamToFile([scriptblock]$Producer, [string]$Path, [string]$Title) {
-  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
-  Add-LogHeader -Path $Path -Title $Title
-  while ($true) {
-    try {
-      & $Producer 2>&1 | Tee-Object -FilePath $Path -Append
-    } catch {
-      $message = "[$(Get-Date -Format o)] collector error: $($_.Exception.Message)"
-      $message | Tee-Object -FilePath $Path -Append
+  $writer = New-LogWriter -Path $Path -Title $Title
+  try {
+    while ($true) {
+      try {
+        & $Producer 2>&1 | ForEach-Object { Write-LogLine -Writer $writer -Line $_.ToString() }
+      } catch {
+        $message = "[$(Get-Date -Format o)] collector error: $($_.Exception.Message)"
+        Write-LogLine -Writer $writer -Line $message
+      }
+      Write-LogLine -Writer $writer -Line "[$(Get-Date -Format o)] stream ended; retrying in 2 seconds"
+      Start-Sleep -Seconds 2
     }
-    "[$(Get-Date -Format o)] stream ended; retrying in 2 seconds" | Tee-Object -FilePath $Path -Append
-    Start-Sleep -Seconds 2
+  } finally {
+    $writer.Dispose()
   }
 }
 
@@ -53,49 +66,40 @@ function Run-Phone([string]$DeviceSerial, [string]$Path, [string]$Label) {
   }
 }
 
-function Run-Docker([string]$Path) {
-  Push-Location $repoRoot
-  try {
-    Write-Host "Docker log -> $Path"
-    Write-StreamToFile -Path $Path -Title 'Docker services' -Producer {
-      & docker compose logs -f --tail=200 api dashboard keycloak mosquitto device-gateway edge
-    }
-  } finally {
-    Pop-Location
-  }
-}
-
 function Write-SerialToFile([string]$PortName, [int]$BaudRate, [string]$Path, [string]$Title) {
-  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
-  Add-LogHeader -Path $Path -Title $Title
-  while ($true) {
-    $serialPort = $null
-    try {
-      $serialPort = [System.IO.Ports.SerialPort]::new($PortName, $BaudRate, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
-      $serialPort.ReadTimeout = 1000
-      $serialPort.DtrEnable = $false
-      $serialPort.RtsEnable = $false
-      $serialPort.Open()
-      "[$(Get-Date -Format o)] serial connected: $PortName @ $BaudRate" | Tee-Object -FilePath $Path -Append
-      while ($serialPort.IsOpen) {
-        try {
-          $line = $serialPort.ReadLine()
-          $line | Tee-Object -FilePath $Path -Append
-        } catch [System.TimeoutException] {
-          continue
+  $writer = New-LogWriter -Path $Path -Title $Title
+  try {
+    while ($true) {
+      $serialPort = $null
+      try {
+        $serialPort = [System.IO.Ports.SerialPort]::new($PortName, $BaudRate, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
+        $serialPort.ReadTimeout = 1000
+        $serialPort.DtrEnable = $false
+        $serialPort.RtsEnable = $false
+        $serialPort.Open()
+        Write-LogLine -Writer $writer -Line "[$(Get-Date -Format o)] serial connected: $PortName @ $BaudRate"
+        while ($serialPort.IsOpen) {
+          try {
+            $line = $serialPort.ReadLine()
+            Write-LogLine -Writer $writer -Line $line
+          } catch [System.TimeoutException] {
+            continue
+          }
+        }
+      } catch {
+        $message = "[$(Get-Date -Format o)] serial collector error: $($_.Exception.Message)"
+        Write-LogLine -Writer $writer -Line $message
+      } finally {
+        if ($serialPort) {
+          if ($serialPort.IsOpen) { $serialPort.Close() }
+          $serialPort.Dispose()
         }
       }
-    } catch {
-      $message = "[$(Get-Date -Format o)] serial collector error: $($_.Exception.Message)"
-      $message | Tee-Object -FilePath $Path -Append
-    } finally {
-      if ($serialPort) {
-        if ($serialPort.IsOpen) { $serialPort.Close() }
-        $serialPort.Dispose()
-      }
+      Write-LogLine -Writer $writer -Line "[$(Get-Date -Format o)] serial stream ended; retrying in 2 seconds"
+      Start-Sleep -Seconds 2
     }
-    "[$(Get-Date -Format o)] serial stream ended; retrying in 2 seconds" | Tee-Object -FilePath $Path -Append
-    Start-Sleep -Seconds 2
+  } finally {
+    $writer.Dispose()
   }
 }
 
@@ -108,16 +112,23 @@ if ($Mode -ne 'start') {
   if ([string]::IsNullOrWhiteSpace($LogFile)) { throw '-LogFile is required for a collector pane.' }
   switch ($Mode) {
     'phone' { Run-Phone -DeviceSerial $Serial -Path $LogFile -Label "Phone $($Serial)" }
-    'docker' { Run-Docker -Path $LogFile }
     'esp32' { Run-Esp32 -Path $LogFile }
   }
   exit 0
 }
 
 if (-not (Test-Path -LiteralPath $adbPath)) { throw "ADB was not found at $adbPath" }
-$devices = @(& $adbPath devices | Where-Object { $_ -match '^\S+\s+device$' } | ForEach-Object { ($_ -split '\s+')[0] })
+$adbOutput = @(& $adbPath devices -l 2>&1)
+$adbExitCode = $LASTEXITCODE
+if ($adbExitCode -ne 0) {
+  $details = ($adbOutput | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+  throw "ADB could not list Android devices (exit code $adbExitCode). Check the local ADB server on port 5037 and retry. ADB output:`n$details"
+}
+$deviceRows = @($adbOutput | Where-Object { $_ -match '^\S+\s+(device|unauthorized|offline)\b' })
+$devices = @($deviceRows | Where-Object { $_ -match '^\S+\s+device\b' } | ForEach-Object { ($_ -split '\s+')[0] })
 if ($devices.Count -lt 2) {
-  throw "Two authorized Android devices are required. Found $($devices.Count): $($devices -join ', ')"
+  $listed = if ($deviceRows.Count) { $deviceRows -join [Environment]::NewLine } else { 'ADB listed no connected devices.' }
+  throw "Two authorized Android devices are required; found $($devices.Count) authorized. Device status:`n$listed`nReconnect both phones, unlock them, accept each USB debugging prompt, then verify with adb devices -l."
 }
 if ([string]::IsNullOrWhiteSpace($PhoneA)) { $PhoneA = $devices[0] }
 if ([string]::IsNullOrWhiteSpace($PhoneB)) { $PhoneB = ($devices | Where-Object { $_ -ne $PhoneA } | Select-Object -First 1) }
@@ -128,7 +139,6 @@ if ([string]::IsNullOrWhiteSpace($LogRoot)) { $LogRoot = Join-Path $repoRoot "lo
 New-Item -ItemType Directory -Force -Path $LogRoot | Out-Null
 $phoneALog = Join-Path $LogRoot 'phone-a.log'
 $phoneBLog = Join-Path $LogRoot 'phone-b.log'
-$dockerLog = Join-Path $LogRoot 'docker.log'
 $esp32Log = Join-Path $LogRoot 'esp32-com9.log'
 
 $shell = Resolve-PowerShell
@@ -144,6 +154,13 @@ function PaneArgs([string]$PaneMode, [string]$Title, [string]$Path, [string]$Dev
   return @('--title', $Title, $shell) + (CollectorArgs $PaneMode $Path $Device)
 }
 
+function Quote-ProcessArgument([string]$Value) {
+  if ($Value -match '[\s"]') {
+    return '"' + $Value.Replace('"', '\"') + '"'
+  }
+  return $Value
+}
+
 $wt = Get-Command wt.exe -ErrorAction SilentlyContinue
 $wtUsable = $false
 if ($wt) {
@@ -157,22 +174,35 @@ if ($wt) {
 if ($wtUsable -and -not $SeparateWindows) {
   $wtArgs = @('new-tab') + (PaneArgs 'phone' "Phone A - $PhoneA" $phoneALog $PhoneA)
   $wtArgs += @(';', 'split-pane', '-H') + (PaneArgs 'phone' "Phone B - $PhoneB" $phoneBLog $PhoneB)
-  $wtArgs += @(';', 'split-pane', '-V') + (PaneArgs 'docker' 'Docker services' $dockerLog '')
   $wtArgs += @(';', 'split-pane', '-V') + (PaneArgs 'esp32' "ESP32 $Esp32Port" $esp32Log '')
-  Start-Process -FilePath $wt.Source -ArgumentList $wtArgs | Out-Null
-  Write-Host "Opened split log console. Logs are saved under $LogRoot"
+  $wtCommandLine = ($wtArgs | ForEach-Object { Quote-ProcessArgument ([string]$_) }) -join ' '
+  Start-Process -FilePath $wt.Source -ArgumentList $wtCommandLine | Out-Null
 } else {
   if ($SeparateWindows) {
-    Write-Warning 'Opening four separate PowerShell windows by request.'
+    Write-Warning 'Opening three separate PowerShell windows by request.'
   } else {
-    Write-Warning 'Windows Terminal (wt.exe) could not be launched; opening four separate PowerShell windows.'
+    Write-Warning 'Windows Terminal (wt.exe) could not be launched; opening three separate PowerShell windows.'
   }
   Start-Process -FilePath $shell -ArgumentList (CollectorArgs 'phone' $phoneALog $PhoneA) | Out-Null
   Start-Process -FilePath $shell -ArgumentList (CollectorArgs 'phone' $phoneBLog $PhoneB) | Out-Null
-  Start-Process -FilePath $shell -ArgumentList (CollectorArgs 'docker' $dockerLog '') | Out-Null
   Start-Process -FilePath $shell -ArgumentList (CollectorArgs 'esp32' $esp32Log '') | Out-Null
-  Write-Host "Opened separate log windows. Logs are saved under $LogRoot"
 }
+
+$expectedLogs = @($phoneALog, $phoneBLog, $esp32Log)
+$deadline = (Get-Date).AddSeconds(10)
+do {
+  $missingLogs = @($expectedLogs | Where-Object { -not (Test-Path -LiteralPath $_) })
+  if ($missingLogs.Count -eq 0) { break }
+  Start-Sleep -Milliseconds 500
+} while ((Get-Date) -lt $deadline)
+
+if ($missingLogs.Count -gt 0) {
+  $missingNames = ($missingLogs | ForEach-Object { Split-Path -Leaf $_ }) -join ', '
+  throw "Log collector windows did not start; these logs were not created: $missingNames. Try -SeparateWindows or run the collector panes directly."
+}
+
+$layout = if ($wtUsable -and -not $SeparateWindows) { 'split log console' } else { 'separate log windows' }
+Write-Host "Opened $layout. Logs are saved under $LogRoot"
 
 Write-Host "Phone A: $PhoneA"
 Write-Host "Phone B: $PhoneB"
