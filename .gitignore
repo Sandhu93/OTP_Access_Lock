@@ -34,3 +34,10 @@ infra/mosquitto/aclfile.local
 secrets/
 logs/debug/
 node_modules/
+
+# Python bytecode anywhere in the repo
+__pycache__/
+*.pyc
+
+# Metro bundler scratch cache
+mobile/.task-tmp/
