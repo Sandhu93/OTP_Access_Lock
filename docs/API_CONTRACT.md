@@ -2,6 +2,10 @@
 
 Status: **local integration profile connected / production providers not yet approved**.
 
+Implementations: the Cloudflare Worker in `worker/` (Supabase Auth + Supabase Postgres) is the
+hosted implementation; the Django backend in `backend/` is the original local profile. Where they
+differ, this document describes the Worker and notes the Django behavior. See `worker/README.md`.
+
 The backend is the authorization source of truth. The admin dashboard and mobile app are clients;
 neither client may approve, issue an OTP, or decide that a lock should actuate.
 
@@ -24,7 +28,15 @@ tenant header must never be accepted in a production deployment.
 
 ## Authentication mode
 
-`GET /api/v1/auth/config` returns the configured mode (`oidc` or `password_demo`). OIDC remains the
+**Worker:** every route except `/healthz` and `/api/v1/auth/config` requires a Supabase Auth access
+token (`Authorization: Bearer ...`), verified against the project's published signing keys
+(issuer `<SUPABASE_URL>/auth/v1`, audience `authenticated`). `GET /api/v1/auth/config` returns
+`{"mode": "supabase"}`. Mobile callers must be linked to an active enrolled user; dashboard callers
+need an active tenant membership, and send `X-Tenant-ID` when they belong to several tenants. With
+`REQUIRE_ADMIN_MFA=true`, admin routes require an MFA session (`aal2`). There are no cookies, so no
+CSRF endpoint, and CORS allows only the configured dashboard origins.
+
+**Django:** `GET /api/v1/auth/config` returns the configured mode (`oidc` or `password_demo`). OIDC remains the
 default. The temporary password mode is enabled only by setting `AUTH_MODE=password_demo` and
 providing `DEMO_AUTH_SIGNING_KEY` through a secret manager; it is not production authentication.
 Dashboard password sign-in creates a Django session and requires CSRF protection. Mobile password
@@ -146,10 +158,22 @@ it does not mean the lock opened. `ACTUATED` is set only when the lock reports
 `DEVICE_MQTT_PROTOCOL.md`). If the lock reports nothing, the request moves to `EXPIRED` 15 seconds
 after the grant's own expiry. Clients must show "unlocked" only for `ACTUATED`.
 
-If signing or MQTT delivery fails, OTP verification and presence routes return HTTP 503 with
+If signing or MQTT delivery fails, OTP verification and heartbeat routes return HTTP 503 with
 `error_code` `grant_delivery_failed` (broker did not accept the grant, or the lock is offline) or
-`grant_provider_unavailable` (signer not configured). The OTP verification is rolled back, so the
-same code can be retried while the challenge is valid, and no attempt is consumed.
+`grant_provider_unavailable` (signer not configured). In either case the same code can be
+resubmitted while the request is open, and no attempt is consumed:
+
+- **Worker:** the OTP stays verified and the request stays `presence_verifying`. Resubmitting the
+  same code retries delivery (a different code is rejected without counting an attempt). Presence
+  heartbeats issue a grant only if none was attempted yet, so a failed delivery is never retried
+  without the person acting. Each delivery attempt is recorded before it is published, so a lock
+  result can be matched even if the broker's acknowledgement was lost; at most one grant per
+  request is ever recorded as published.
+- **Django:** the OTP verification is rolled back with the failed grant.
+
+Only one request per locker can be in progress (`pending_review` through `token_issued`): either
+enrolled person may initiate, but a second request while one is open returns HTTP 409
+`locker_busy`. Stale requests are expired first, so a timed-out request never blocks the locker.
 
 Every transition is transactional, idempotent where appropriate, tenant-scoped, and recorded in
 the audit log. OTP verification and attempt increments must use a database row lock or equivalent

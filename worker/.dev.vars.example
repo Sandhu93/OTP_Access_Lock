@@ -1,0 +1,5 @@
+# Copy to .dev.vars (gitignored) for `wrangler dev`. Local values only: production secrets are set
+# with `wrangler secret put` and must be different. Generate each key with:
+#   node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+OTP_HASH_PEPPER=
+OTP_ENCRYPTION_KEY=

@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "access-lock-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  // Run near the database rather than near the caller: each request makes several queries.
+  "placement": { "mode": "smart" },
+  "observability": { "enabled": true },
+  "vars": {
+    "SUPABASE_URL": "https://ivtaaeamrnzxphftnpjy.supabase.co",
+    // Add the Cloudflare Pages dashboard origin here when it is deployed (phase 5).
+    "ALLOWED_ORIGINS": "http://localhost:3000,http://127.0.0.1:3000",
+    "GRANT_TTL_SECONDS": "45",
+    "OTP_TTL_SECONDS": "180",
+    "AUTO_APPROVE_DEVICES": "false",
+    "REQUIRE_ADMIN_MFA": "false"
+  },
+  // Supabase's certificate is not publicly trusted, so Workers reach it through Hyperdrive.
+  // Create it once (see README.md) and replace the id; the id is not a secret.
+  // For `wrangler dev`, set CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE instead.
+  "hyperdrive": [
+    { "binding": "HYPERDRIVE", "id": "00000000000000000000000000000000" }
+  ]
+  // Secrets (wrangler secret put / .dev.vars): OTP_HASH_PEPPER, OTP_ENCRYPTION_KEY.
+}
