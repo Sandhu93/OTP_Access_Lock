@@ -27,3 +27,23 @@ test('administrator rejection and OTP lockout keep their own failure copy', () =
   assert.deepEqual(requestOutcome('rejected'), {kind: 'failure', failureType: 'adminRejected'});
   assert.deepEqual(requestOutcome('otp_locked_out'), {kind: 'failure', failureType: 'otpLockedOut'});
 });
+
+test('every Worker status maps to an outcome, and only actuated is success', () => {
+  const workerStatuses = ['pending_review', 'approved_waiting_second_party', 'presence_verifying', 'token_issued', 'actuated', 'rejected', 'otp_locked_out', 'expired', 'aborted'];
+  const kinds = Object.fromEntries(workerStatuses.map(status => [status, requestOutcome(status, 'pending_review').kind]));
+  assert.deepEqual(kinds, {
+    pending_review: 'pending',
+    approved_waiting_second_party: 'approved',
+    presence_verifying: 'approved',
+    token_issued: 'awaitingLock',
+    actuated: 'success',
+    rejected: 'failure',
+    otp_locked_out: 'failure',
+    expired: 'failure',
+    aborted: 'failure',
+  });
+});
+
+test('a request that expires while the second person is verifying is a plain expiry', () => {
+  assert.deepEqual(requestOutcome('expired', 'presence_verifying'), {kind: 'failure', failureType: 'requestExpired'});
+});

@@ -23,11 +23,15 @@ async function requestBlePermissions() {
   }
 
   if (Platform.Version >= 31) {
+    // Location is requested too: BLUETOOTH_SCAN without the neverForLocation flag can need it on
+    // some Android 12+ phones. It is not required to be granted.
     const result = await PermissionsAndroid.requestMultiple([
       PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
       PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
+      PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
     ]);
-    return Object.values(result).every(value => value === PermissionsAndroid.RESULTS.GRANTED);
+    return result[PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN] === PermissionsAndroid.RESULTS.GRANTED
+      && result[PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT] === PermissionsAndroid.RESULTS.GRANTED;
   }
 
   const result = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION);

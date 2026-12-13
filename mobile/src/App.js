@@ -13,7 +13,8 @@ import {
 import {useLockBle} from './ble/useLockBle';
 import {bytesToCompactHex} from './ble/lockProtocol';
 import {createAccessLockApi} from './backend/accessLockApi';
-import {MOBILE_API_BASE_URL, useAccessLockAuth} from './auth/accessLockAuth';
+import {MOBILE_PUBLIC_ORIGIN as MOBILE_API_BASE_URL} from './config/localDemo';
+import {useAccessLockAuth} from './auth/accessLockAuth';
 import {
   Banner,
   BottomNav,
@@ -98,24 +99,21 @@ function BrandLogo({compact = false}) {
 }
 
 function LoginScreen({auth}) {
-  const [tenantSlug, setTenantSlug] = useState('');
-  const [employeeId, setEmployeeId] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [rememberCredentials, setRememberCredentials] = useState(false);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    if (auth.authMode !== 'password_demo') return;
     let active = true;
     AccessLockSecureStore.getItem(SAVED_CREDENTIALS_KEY).then(value => {
       if (!active || !value) return;
       const saved = JSON.parse(value);
-      setTenantSlug(saved.tenantSlug || '');
-      setEmployeeId(saved.employeeId || '');
+      setEmail(saved.email || '');
       setPassword(saved.password || '');
-      setRememberCredentials(true);
+      setRememberCredentials(Boolean(saved.email));
     }).catch(() => {});
     return () => { active = false; };
-  }, [auth.authMode]);
+  }, []);
   const toggleRememberCredentials = async () => {
     const next = !rememberCredentials;
     setRememberCredentials(next);
@@ -124,7 +122,7 @@ function LoginScreen({auth}) {
   const submit = async () => {
     setBusy(true);
     try {
-      const credentials = {tenantSlug: tenantSlug.trim(), employeeId: employeeId.trim(), password};
+      const credentials = {email: email.trim(), password};
       await auth.signIn(credentials);
       if (rememberCredentials) await AccessLockSecureStore.setItem(SAVED_CREDENTIALS_KEY, JSON.stringify(credentials));
       else await AccessLockSecureStore.removeItem(SAVED_CREDENTIALS_KEY);
@@ -140,27 +138,18 @@ function LoginScreen({auth}) {
         <Text style={styles.pageHeading}>Sign in to continue</Text>
         <Text style={styles.pageSubtitle}>Use your enrolled identity. The lock remains closed until the backend verifies both people.</Text>
       </View>
-      <Card>
-        <Text style={styles.sectionHeading}>{auth.authMode === 'password_demo' ? 'Temporary demo sign-in' : 'Organization sign-in'}</Text>
-        <Text style={styles.body}>{auth.authMode === 'password_demo' ? 'Use the organization code and employee credentials assigned for this test. Your short-lived access token is stored in Android Keystore.' : 'Sign in with your organization identity provider. The lock remains closed unless the backend verifies both enrolled people.'}</Text>
-        {auth.error ? <Banner tone="danger" text={auth.error} /> : null}
+      {auth.error ? <Card><Banner tone="danger" text={auth.error} /></Card> : null}
+      <Card style={styles.signInCard}>
+        <TextInput value={email} onChangeText={setEmail} autoCapitalize="none" autoCorrect={false} keyboardType="email-address" textContentType="emailAddress" placeholder="Email" placeholderTextColor={colors.textTertiary} style={styles.signInInput} accessibilityLabel="Email" />
+        <TextInput value={password} onChangeText={setPassword} autoCapitalize="none" autoCorrect={false} secureTextEntry placeholder="Password" placeholderTextColor={colors.textTertiary} style={styles.signInInput} accessibilityLabel="Password" />
+        <Pressable accessibilityRole="checkbox" accessibilityState={{checked: rememberCredentials}} onPress={toggleRememberCredentials} style={styles.rememberCredentials}>
+          <View style={[styles.rememberCheckbox, rememberCredentials && styles.rememberCheckboxChecked]}>{rememberCredentials ? <Text style={styles.rememberCheckmark}>✓</Text> : null}</View>
+          <View style={styles.rememberCopy}><Text style={styles.rememberTitle}>Remember credentials on this phone</Text><Text style={styles.muted}>Stored encrypted with Android Keystore. Turn off to remove them.</Text></View>
+        </Pressable>
+        <Button label={busy ? 'Signing in…' : 'Sign in'} onPress={submit} loading={busy} disabled={busy || !email.trim() || !password} style={styles.pageButton} />
+        <Text style={styles.demoAuthWarning}>Demo build. Not for production use.</Text>
       </Card>
-      {auth.authMode === 'password_demo' ? (
-        <Card style={styles.signInCard}>
-          <TextInput value={tenantSlug} onChangeText={setTenantSlug} autoCapitalize="none" autoCorrect={false} placeholder="Organization code" placeholderTextColor={colors.textTertiary} style={styles.signInInput} accessibilityLabel="Organization code" />
-          <TextInput value={employeeId} onChangeText={setEmployeeId} autoCapitalize="characters" autoCorrect={false} placeholder="Employee ID" placeholderTextColor={colors.textTertiary} style={styles.signInInput} accessibilityLabel="Employee ID" />
-          <TextInput value={password} onChangeText={setPassword} autoCapitalize="none" autoCorrect={false} secureTextEntry placeholder="Password" placeholderTextColor={colors.textTertiary} style={styles.signInInput} accessibilityLabel="Password" />
-          <Pressable accessibilityRole="checkbox" accessibilityState={{checked: rememberCredentials}} onPress={toggleRememberCredentials} style={styles.rememberCredentials}>
-            <View style={[styles.rememberCheckbox, rememberCredentials && styles.rememberCheckboxChecked]}>{rememberCredentials ? <Text style={styles.rememberCheckmark}>✓</Text> : null}</View>
-            <View style={styles.rememberCopy}><Text style={styles.rememberTitle}>Remember credentials on this phone</Text><Text style={styles.muted}>Stored encrypted with Android Keystore. Turn off to remove them.</Text></View>
-          </Pressable>
-          <Button label={busy ? 'Signing in…' : 'Sign in'} onPress={submit} loading={busy} disabled={busy || !tenantSlug || !employeeId || !password} style={styles.pageButton} />
-          <Text style={styles.demoAuthWarning}>Password-only temporary demo mode. Not for production use.</Text>
-        </Card>
-      ) : auth.authMode === 'oidc' ? (
-        <Button label="Sign in with Muthoot Finance" onPress={() => auth.signIn().catch(() => {})} style={styles.pageButton} />
-      ) : null}
-      <Text style={styles.devNote}>Local demo endpoint: {MOBILE_API_BASE_URL}</Text>
+      <Text style={styles.devNote}>Server: {MOBILE_API_BASE_URL}</Text>
     </Screen>
   );
 }
@@ -468,24 +457,23 @@ function OtpScreen({ble, api, request, onBack, onSuccess, onFailure}) {
           if (active) callbacks.current.onFailure('requestExpired');
           return;
         }
-        if (active) {setChallenge(next); setOtp(next.otp);}
+        if (active) {setChallenge(next); setOtp(next.otp); setChallengeLoadError('');}
       } catch (error) {
         if (!active) return;
         if (error.status === 410 || error.errorCode === 'challenge_expired') {
           callbacks.current.onFailure('requestExpired');
         } else if (error.errorCode === 'request_not_approved') {
           callbacks.current.onFailure('requestNotApproved');
-        } else if (error.errorCode === 'presence_required') {
-          // B's authenticated presence row is created just before this screen
-          // opens. The backend heartbeat may not be fresh yet; keep the screen
-          // alive and retry rather than treating this as a rejected request.
-          setChallengeLoadError('Waiting for both people’s locker presence. Keep both phones connected; the code will load automatically.');
-          retryTimer = setTimeout(load, 1200);
-        } else if (error.status !== 401 && error.status !== 403) {
-          setChallenge({challenge_id: challengeId, request_id: request.id});
-          setChallengeLoadError('Code details could not be loaded automatically. Enter the six-digit code delivered for this approved request; the server will validate it.');
-        } else {
+        } else if (error.status === 401 || error.status === 403) {
           callbacks.current.onFailure(otpFailureType(error));
+        } else {
+          // presence_required (409): B's backend presence row was just created and the heartbeat may
+          // not be fresh yet. Network or 5xx errors are transient too. Keep the screen alive and
+          // retry; the challenge expiry (410) ends the loop.
+          setChallengeLoadError(error.errorCode === 'presence_required'
+            ? 'Waiting for both people’s locker presence. Keep both phones connected; the code will load automatically.'
+            : `Loading the code… ${error.message}`);
+          retryTimer = setTimeout(load, 1500);
         }
       }
     };
@@ -592,6 +580,7 @@ function App() {
   const [deviceId, setDeviceId] = useState('');
   const [deviceError, setDeviceError] = useState('');
   const [deviceEnrollmentStatus, setDeviceEnrollmentStatus] = useState('requesting');
+  const [enrollmentAttempt, setEnrollmentAttempt] = useState(0);
   const api = useMemo(() => createAccessLockApi({baseUrl: MOBILE_API_BASE_URL, getAccessToken: auth.getAccessToken, getDeviceId: async () => deviceId}), [auth.getAccessToken, deviceId]);
   const [stack, setStack] = useState([{name: 'LockerHome'}]);
   const [foundDevice, setFoundDevice] = useState(null);
@@ -695,7 +684,9 @@ function App() {
         while (active) {
           await new Promise(resolve => setTimeout(resolve, 5000));
           if (!active) return;
-          const current = await enrollmentApi.getDeviceEnrollmentStatus(result.device_id);
+          let current;
+          try { current = await enrollmentApi.getDeviceEnrollmentStatus(result.device_id); }
+          catch (pollError) { if (pollError.status === 401 || pollError.status === 403) throw pollError; continue; }
           if (!active) return;
           setDeviceEnrollmentStatus(current.status);
           if (current.status === 'active') {setDeviceId(current.device_id); setDeviceError(''); return;}
@@ -707,11 +698,11 @@ function App() {
       } catch (error) {if (active) {setDeviceEnrollmentStatus('error'); setDeviceError(error.message);}}
     })();
     return () => {active = false;};
-  }, [auth.getAccessToken, auth.isSignedIn]);
+  }, [auth.getAccessToken, auth.isSignedIn, enrollmentAttempt]);
 
   if (auth.loading) return <Screen><ActivityIndicator size="large" color={colors.accent} /></Screen>;
   if (!auth.isSignedIn) return <LoginScreen auth={auth} />;
-  if (!deviceId) return <Screen><TopBar title="Preparing secure device" centered eyebrow="Device enrollment" />{deviceEnrollmentStatus === 'error' ? null : <ActivityIndicator size="large" color={colors.accent} />}<Text style={styles.centerNote}>{deviceError || (deviceEnrollmentStatus === 'pending' ? 'Waiting for administrator approval. This screen updates automatically after the decision.' : 'Registering this phone with the authorization service…')}</Text><Button label="Sign out" onPress={auth.signOut} variant="secondary" /></Screen>;
+  if (!deviceId) return <Screen><TopBar title="Preparing secure device" centered eyebrow="Device enrollment" />{deviceEnrollmentStatus === 'error' ? null : <ActivityIndicator size="large" color={colors.accent} />}<Text style={styles.centerNote}>{deviceError || (deviceEnrollmentStatus === 'pending' ? 'Waiting for administrator approval. This screen updates automatically after the decision.' : 'Registering this phone with the authorization service…')}</Text>{deviceEnrollmentStatus === 'error' ? <Button label="Try again" onPress={() => {setDeviceError(''); setDeviceEnrollmentStatus('requesting'); setEnrollmentAttempt(count => count + 1);}} style={styles.pageButton} /> : null}<Button label="Sign out" onPress={auth.signOut} variant="secondary" /></Screen>;
 
   const navigate = (name, params = {}) => setStack(previous => [...previous, {name, ...params}]);
   const replace = (name, params = {}) => setStack(previous => [...previous.slice(0, -1), {name, ...params}]);
