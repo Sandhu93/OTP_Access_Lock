@@ -10,7 +10,7 @@ export interface Deps {
   config: Config;
   verifyToken: TokenVerifier;
   otp: OtpCrypto;
-  /** Null until grant signing is configured (phase 3): issuing a grant then fails closed. */
+  /** Null until grant signing and delivery are configured: issuing a grant then fails closed. */
   signer: GrantSigner | null;
   publisher: GrantPublisher | null;
 }

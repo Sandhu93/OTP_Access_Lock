@@ -1,26 +1,41 @@
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "access-lock-api",
-  "main": "src/index.ts",
-  "compatibility_date": "2026-12-01",
-  "compatibility_flags": ["nodejs_compat"],
-  // Run near the database rather than near the caller: each request makes several queries.
-  "placement": { "mode": "smart" },
-  "observability": { "enabled": true },
-  "vars": {
-    "SUPABASE_URL": "https://ivtaaeamrnzxphftnpjy.supabase.co",
-    // Add the Cloudflare Pages dashboard origin here when it is deployed (phase 5).
-    "ALLOWED_ORIGINS": "http://localhost:3000,http://127.0.0.1:3000",
-    "GRANT_TTL_SECONDS": "45",
-    "OTP_TTL_SECONDS": "180",
-    "AUTO_APPROVE_DEVICES": "false",
-    "REQUIRE_ADMIN_MFA": "false"
-  },
-  // Supabase's certificate is not publicly trusted, so Workers reach it through Hyperdrive.
-  // Create it once (see README.md) and replace the id; the id is not a secret.
-  // For `wrangler dev`, set CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE instead.
-  "hyperdrive": [
-    { "binding": "HYPERDRIVE", "id": "00000000000000000000000000000000" }
-  ]
-  // Secrets (wrangler secret put / .dev.vars): OTP_HASH_PEPPER, OTP_ENCRYPTION_KEY.
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "access-lock-api",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-01",
+	"compatibility_flags": [
+		"nodejs_compat"
+	],
+	// Run near the database rather than near the caller: each request makes several queries.
+	"placement": {
+		"mode": "smart"
+	},
+	"observability": {
+		"enabled": true
+	},
+	"vars": {
+		"SUPABASE_URL": "https://ivtaaeamrnzxphftnpjy.supabase.co",
+		// Add the Cloudflare Pages dashboard origin here when it is deployed (phase 5).
+		"ALLOWED_ORIGINS": "http://localhost:3000,http://127.0.0.1:3000,https://otp-access-lock.pages.dev",
+		"GRANT_TTL_SECONDS": "45",
+		// Must equal DEMO_SIGNING_KEY_ID in the lock firmware (scripts/setup-grant-key.mjs writes it).
+		"GRANT_SIGNING_KEY_ID": "access-lock-worker-v1",
+		// Demo setting: docs/SECURITY_RULES.md says 60. Longer gives a slow live demo time; set "60" for a pilot.
+		"OTP_TTL_SECONDS": "180",
+		"AUTO_APPROVE_DEVICES": "false",
+		"REQUIRE_ADMIN_MFA": "false"
+	},
+	// Supabase's certificate is not publicly trusted, so Workers reach it through Hyperdrive.
+	// Create it once (README.md, docs/DEMO_RUNBOOK.md) against the Supabase SESSION pooler (port 5432),
+	// with caching disabled; `--update-config` replaces the id below. The id is not a secret.
+	// For `wrangler dev`, set CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE instead.
+	"hyperdrive": [
+		{
+			"binding": "HYPERDRIVE",
+			"id": "64f3bb288e9d45c5bb744d9cfd1b454f"
+		}
+	]
+	// Secrets (wrangler secret put / .dev.vars), set AFTER the first deploy: OTP_HASH_PEPPER,
+	// OTP_ENCRYPTION_KEY, GRANT_SIGNING_PRIVATE_KEY (scripts/setup-grant-key.mjs), EMQX_API_URL,
+	// EMQX_APP_ID, EMQX_APP_SECRET, LOCK_EVENT_SECRET. Step-by-step: docs/DEMO_RUNBOOK.md.
 }

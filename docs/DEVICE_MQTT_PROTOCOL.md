@@ -84,7 +84,12 @@ stay at or below 120.
 
 ### Delivery confirmation
 
-The backend publishes each grant with QoS 1 from a short-lived MQTT client that uses a unique
+The Worker publishes each grant through the EMQX HTTP API with QoS 1, never retained. The grant
+counts as issued only on HTTP 200 (at least one subscriber received it). HTTP 202 (no subscriber),
+any other status, or no answer within 5 seconds returns `grant_delivery_failed`. Broker
+authorization rules must let only the lock subscribe to its command topic.
+
+The Django backend publishes each grant with QoS 1 from a short-lived MQTT client that uses a unique
 client ID (`{MQTT_CLIENT_ID}-grant-{random}`), so it never takes over the telemetry consumer's
 session. It treats the grant as issued only when the broker accepts the connection and returns a
 successful PUBACK. A missing CONNACK or PUBACK, a refused connection, a failing PUBACK reason (for
@@ -107,7 +112,9 @@ payload cannot make the lock report a result for a real grant. Rejections before
 verification (`bad_payload`, `wrong_device`, `bad_signature`) omit both fields. The lock actuates
 before it publishes the accepted event.
 
-The backend MQTT consumer moves the matching `token_issued` request to `actuated` on acceptance, or
+The Worker receives these events from an EMQX rule at `POST /api/v1/broker/lock-events`,
+authenticated by a shared secret; the Django backend uses its MQTT consumer. Either one moves the
+matching `token_issued` request to `actuated` on acceptance, or
 `aborted` on rejection. A `replay` rejection never aborts a request, because QoS 1 can redeliver an
 already-accepted grant. These events are status reporting only: they are not authenticated beyond
 the shared demo broker credentials and never authorize anything. A successful nonce is

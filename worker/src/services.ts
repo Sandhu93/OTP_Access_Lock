@@ -176,9 +176,19 @@ export async function approveRequest(
             now() + make_interval(secs => ${otpTtlSeconds}), ${OTP_MAX_ATTEMPTS})`;
 }
 
+/** Rejects a request awaiting review. A request already approved but with no grant issued yet
+ * (waiting for the OTP, or OTP verified and waiting for delivery) is cancelled instead, so an
+ * abandoned request cannot hold the locker until its window runs out. Cancelling only ends the
+ * request: it can never issue or deliver a grant, and nothing issued is affected. */
 export async function rejectRequest(tx: Tx, admin: Actor, requestId: string, reason: string): Promise<void> {
   const request = await normalizeRequest(tx, requestId);
   if (!request) throw new ApiError(404, 'request not found');
+  if (request.status === APPROVED_WAITING || request.status === PRESENCE_VERIFYING) {
+    // The approval's reviewer and reason stay as they were; the cancellation and its reason are audited.
+    await tx`update access_lock.unlock_requests set status = ${ABORTED} where id = ${requestId}::uuid`;
+    await audit(tx, request.tenant_id, admin, 'unlock_request.cancelled', requestId, {previous_status: request.status, reason});
+    return;
+  }
   if (request.status !== PENDING_REVIEW) throw new ApiError(409, 'request is not awaiting review', 'request_not_pending');
   await tx`
     update access_lock.unlock_requests
@@ -374,8 +384,9 @@ export async function recordLockGrantResult(
   sql: Sql, tenantId: string, lockerId: string, grantId: string, accepted: boolean, reason: string,
 ): Promise<string | null> {
   return withTenant(sql, tenantId, async tx => {
-    const [grant] = await tx<{id: string; request_id: string; actuated_at: Date | null}[]>`
-      select id, request_id, actuated_at from access_lock.signed_unlock_grants
+    const [grant] = await tx<{id: string; request_id: string; actuated_at: Date | null; in_flight: boolean}[]>`
+      select id, request_id, actuated_at, published_at is null and failed_at is null as in_flight
+        from access_lock.signed_unlock_grants
        where id = ${grantId}::uuid and locker_id = ${lockerId}::uuid for update`;
     if (!grant) return null;
     const request = await lockRequest(tx, grant.request_id);
@@ -394,7 +405,18 @@ export async function recordLockGrantResult(
         await audit(tx, tenantId, {type: 'device', id: lockerId}, 'unlock_grant.actuated', request.id, {grant_id: grant.id});
         return ACTUATED;
       }
+      if (!grant.actuated_at) {
+        // The lock opened for a request already closed (for example a delayed report): record it.
+        await audit(tx, tenantId, {type: 'device', id: lockerId}, 'unlock_grant.actuated_after_close', request.id, {
+          grant_id: grant.id, request_status: request.status,
+        });
+      }
       return request.status;
+    }
+    // The lock can answer before the publish is recorded; that grant has evidently arrived.
+    if (request.status === PRESENCE_VERIFYING && grant.in_flight && !NON_TERMINAL_LOCK_REJECTIONS.has(reason)) {
+      await tx`update access_lock.unlock_requests set status = ${TOKEN_ISSUED} where id = ${request.id}::uuid`;
+      request.status = TOKEN_ISSUED;
     }
     if (request.status === TOKEN_ISSUED && !grant.actuated_at && !NON_TERMINAL_LOCK_REJECTIONS.has(reason)) {
       await tx`update access_lock.unlock_requests set status = ${ABORTED} where id = ${request.id}::uuid`;

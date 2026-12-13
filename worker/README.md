@@ -16,13 +16,17 @@ src/routes/admin.ts   dashboard endpoints (overview, reviews, inventory, audit)
 src/services.ts       unlock workflow: expiry, approval, OTP checks, grant issuance, lock results
 src/otp.ts            OTP generation, keyed hashing, AES-GCM envelope
 src/grants.ts         grant claims and envelope (byte-compatible with the lock firmware)
+src/providers.ts      ES256 signer and EMQX HTTP publisher
+src/routes/broker.ts  lock results forwarded by an EMQX rule
 src/auth.ts           Supabase token verification
 src/db.ts             postgres.js connection and tenant transactions
 ```
 
-**Status (phase 2):** signing and MQTT delivery are not wired yet (phase 3). Until then, a correct
-OTP is accepted, but grant issuance fails closed with `503 grant_provider_unavailable`. The lock
-event webhook and the scheduled cleanup come in phase 4.
+**Status (phase 3):** grant signing, MQTT delivery and lock results are implemented and tested
+locally; none of it has run on Cloudflare or EMQX yet. `docs/DEMO_RUNBOOK.md` is the step-by-step
+checklist for the demo; this file is the reference. Until every setting below is present, a correct OTP
+is accepted but grant issuance fails closed with `503 grant_provider_unavailable`. Telemetry (the
+locker's online status) and the scheduled cleanup are not implemented (phase 4).
 
 ## One-time setup
 
@@ -64,7 +68,24 @@ Hyperdrive connects for it. Hyperdrive is included in the Workers free plan (100
      checks the certificate was issued by Supabase.
    - `--update-config` writes the new ID into `wrangler.jsonc`. The ID is not a secret; commit it.
 
-### 2. Secrets
+### 2. Deploy
+
+```powershell
+npm run deploy
+```
+
+Deploy before you set secrets: `wrangler secret put` on a Worker that does not exist yet asks a
+yes/no question, which would swallow a piped secret. Until the secrets exist the Worker answers
+`503 not_configured`, which is expected.
+
+Wrangler prints the Worker URL, for example `https://access-lock-api.<account>.workers.dev`. Then:
+
+- Use that URL as `NEXT_PUBLIC_API_BASE_URL` for the dashboard and as the app's API base URL.
+- Add the dashboard's Pages origin to `ALLOWED_ORIGINS` in `wrangler.jsonc` (phase 5).
+
+The Workers free plan allows 100,000 requests a day.
+
+### 3. Secrets
 
 Each OTP key is 32 random bytes, generated and sent straight to Cloudflare without being displayed:
 
@@ -77,20 +98,59 @@ node -e "process.stdout.write(require('crypto').randomBytes(32).toString('base64
   that is in progress.
 - `OTP_ENCRYPTION_KEY` encrypts the OTP envelope that the second party's app retrieves.
 
-Phase 3 adds the grant signing key and the EMQX credentials the same way.
+### 4. Broker (EMQX Serverless)
 
-### 3. Deploy
+On the deployment's overview page, create an API key and note the API endpoint
+(the **REST API** address shown there; it looks like `https://<host>:8443/api/v5`, and the Worker
+adds `/publish` to it). Enter each value at the prompt:
 
 ```powershell
-npm run deploy
+npx wrangler secret put EMQX_API_URL
+npx wrangler secret put EMQX_APP_ID
+npx wrangler secret put EMQX_APP_SECRET
 ```
 
-Wrangler prints the Worker URL, for example `https://access-lock-api.<account>.workers.dev`. Then:
+Make a random lock-event secret of at least 32 characters, keep it in your password manager, and
+store it with `npx wrangler secret put LOCK_EVENT_SECRET`.
 
-- Use that URL as `NEXT_PUBLIC_API_BASE_URL` for the dashboard and as the app's API base URL.
-- Add the dashboard's Pages origin to `ALLOWED_ORIGINS` in `wrangler.jsonc` (phase 5).
+Under **Access Control → Authorization**, let the lock's MQTT user subscribe only to
+`locks/<tenant>/<locker>/commands` and publish only to its own `telemetry` and `events` topics, and
+deny everything else to every client. Two things depend on this: a grant counts as delivered when
+*any* subscriber receives it, and a lock result is trusted because of the topic it arrives on.
 
-The Workers free plan allows 100,000 requests a day.
+### 5. Lock results
+
+In EMQX **Data Integration**, create an HTTP Server connector for the Worker URL, then a rule:
+
+```sql
+SELECT topic, payload FROM "locks/+/+/events"
+```
+
+with an HTTP action:
+
+- `POST` to path `/api/v1/broker/lock-events`
+- headers `Content-Type: application/json` and `Authorization: Bearer <lock-event secret>`
+- body `{"topic":"${topic}","payload":${payload}}`
+
+Without this rule a request stays at "waiting for the locker" and then expires.
+
+### 6. Grant signing key and lock firmware
+
+From `worker/`, with the lock's `include/demo_device_config.h` present:
+
+```powershell
+node scripts/setup-grant-key.mjs --probe
+```
+
+The script makes a P-256 key pair, stores the private key as a Worker secret without showing or
+saving it, writes the public key and key ID into the firmware header, and waits. Build and flash
+the firmware, then press Enter to send one signed probe. The probe names BLE sessions that do not
+exist, so it cannot open the lock; the serial log should show
+`grant verification result=presence`. Any other result means the lock does not yet trust the key,
+or its tenant, locker or clock differs.
+
+If Cloudflare is not available, `node scripts/setup-grant-key.mjs --local` keeps the private key in
+`worker/.dev.vars` (gitignored) for `npm run dev` instead of storing it in Cloudflare.
 
 ## Running locally
 
@@ -137,7 +197,7 @@ npm run typecheck
 | OTP challenge IDs | integers | UUIDs |
 | Failed grant delivery | The OTP verification was rolled back | The OTP stays verified and the request stays `presence_verifying`. Resubmitting the same code retries delivery and uses no attempt. Heartbeats never retry a failed delivery on their own, so the locker never opens later without the person acting. |
 | Grant records | Saved after a successful publish | Saved before publishing, so the lock's result can still be matched if the broker's acknowledgement is lost |
-| Second request on a busy locker | Allowed | `409 locker_busy`: one initiator at a time per locker |
+| Second request on a busy locker | Allowed | `409 locker_busy`: one initiator at a time per locker. A request that no one finishes ends by itself (10 minutes, or when its OTP expires). An admin can end it sooner with the reject endpoint, which now also cancels a request that is approved but has no grant yet (it becomes `aborted`). |
 | Revoking a person | Status change only | Their open requests are also ended |
 | Dashboard OTP reveal (`demo-otp`) | Available in password-demo mode | Always `404` |
 | Admin MFA | Keycloak policy | Set `REQUIRE_ADMIN_MFA=true` to require a Supabase MFA session (`aal2`) |

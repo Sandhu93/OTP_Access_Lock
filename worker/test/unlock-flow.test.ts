@@ -97,6 +97,29 @@ describe('one initiator at a time', () => {
     expect(retry.body.second_party).toBe(PERSON_A);
     expect(await requestStatus(first.body.id)).toBe('expired');
   });
+
+  it('lets an admin cancel an approved request so an abandoned one does not hold the locker', async () => {
+    const {as, requestId, challengeId, otp} = await approvedWithOtp(world);
+    const cancelled = await as.admin('POST', `/api/v1/admin/unlock-requests/${requestId}/reject/`, {reason: 'Demo reset'});
+    expect(cancelled.body.status).toBe('aborted');
+    expect(await requestStatus(requestId)).toBe('aborted');
+    // The code no longer works and no grant is ever issued.
+    const verified = await as.b('POST', `/api/v1/mobile/otp-challenges/${challengeId}/verify`, {otp});
+    expect(verified.status).toBe(409);
+    expect(world.publisher.published).toEqual([]);
+    // Ending it again is refused, and the locker is free for a new request.
+    expect((await as.admin('POST', `/api/v1/admin/unlock-requests/${requestId}/reject/`, {reason: 'Again'})).status).toBe(409);
+    const next = await as.b('POST', '/api/v1/mobile/unlock-requests', {locker_id: LOCKER_ID, reason: 'Fresh start', ble_session_id: BLE_B});
+    expect(next.status).toBe(201);
+  });
+
+  it('does not let an admin cancel a request whose grant was already issued', async () => {
+    const {as, requestId, challengeId, otp} = await approvedWithOtp(world);
+    await as.b('POST', `/api/v1/mobile/otp-challenges/${challengeId}/verify`, {otp});
+    expect(await requestStatus(requestId)).toBe('token_issued');
+    expect((await as.admin('POST', `/api/v1/admin/unlock-requests/${requestId}/reject/`, {reason: 'Too late'})).status).toBe(409);
+    expect(await requestStatus(requestId)).toBe('token_issued');
+  });
 });
 
 describe('OTP rules', () => {

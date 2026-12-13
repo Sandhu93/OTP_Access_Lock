@@ -14,6 +14,16 @@ export interface Env {
   OTP_HASH_PEPPER?: string;
   /** Secret: base64 AES-256 key for the OTP envelope the second party's app retrieves. */
   OTP_ENCRYPTION_KEY?: string;
+  /** Secret: base64 PKCS#8 P-256 private key that signs unlock grants. */
+  GRANT_SIGNING_PRIVATE_KEY?: string;
+  /** Key ID in each grant; must equal the lock firmware's DEMO_SIGNING_KEY_ID. */
+  GRANT_SIGNING_KEY_ID?: string;
+  /** EMQX deployment API base (https://<host>:8443/api/v5) and its API key. */
+  EMQX_API_URL?: string;
+  EMQX_APP_ID?: string;
+  EMQX_APP_SECRET?: string;
+  /** Secret (>= 32 characters) the EMQX rule sends when it forwards lock events. */
+  LOCK_EVENT_SECRET?: string;
   OTP_TTL_SECONDS?: string;
   GRANT_TTL_SECONDS?: string;
   /** "true" only for a local demo: new phones are activated without admin review. */
@@ -29,6 +39,8 @@ export interface Config {
   grantTtlSeconds: number;
   autoApproveDevices: boolean;
   requireAdminMfa: boolean;
+  /** Null (lock events refused) unless a long enough secret is set. */
+  lockEventSecret: string | null;
 }
 
 /** Bounds mirror the database checks: OTPs live at most 10 minutes, and grants at most
@@ -44,6 +56,7 @@ export function loadConfig(env: Env): Config {
     grantTtlSeconds: boundedInt(env.GRANT_TTL_SECONDS, 45, 10, 120),
     autoApproveDevices: env.AUTO_APPROVE_DEVICES === 'true',
     requireAdminMfa: env.REQUIRE_ADMIN_MFA === 'true',
+    lockEventSecret: (env.LOCK_EVENT_SECRET?.length ?? 0) >= 32 ? env.LOCK_EVENT_SECRET! : null,
   };
 }
 

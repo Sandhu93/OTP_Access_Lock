@@ -4,6 +4,7 @@ import {handleRequest} from './app.ts';
 import {connect} from './db.ts';
 import {loadConfig, type Env} from './env.ts';
 import {OtpCrypto} from './otp.ts';
+import {grantProviders} from './providers.ts';
 
 let otpCache: {pepper: string; key: string; crypto: Promise<OtpCrypto>} | null = null;
 
@@ -39,10 +40,8 @@ export default {
         config,
         otp,
         verifyToken: supabaseTokenVerifier(config.supabaseUrl),
-        // Phase 3 adds the ES256 signer (Worker secret) and the EMQX publisher. Until then
-        // OTP verification succeeds but grant issuance fails closed with a 503.
-        signer: null,
-        publisher: null,
+        // Both are null until configured: grant issuance then fails closed with a 503.
+        ...await grantProviders(env),
       });
     } finally {
       ctx.waitUntil(sql.end({timeout: 5}));

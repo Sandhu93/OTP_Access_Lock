@@ -15,6 +15,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261207.1",
     "@types/node": "^26.6.11",
+    "mqtt": "^5.17.0",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",
     "wrangler": "^4.171.1"

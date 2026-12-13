@@ -3,12 +3,14 @@ import type {Deps} from './deps.ts';
 import {ApiError, json} from './http.ts';
 import {Router} from './router.ts';
 import {registerAdminRoutes} from './routes/admin.ts';
+import {registerBrokerRoutes} from './routes/broker.ts';
 import {registerMobileRoutes} from './routes/mobile.ts';
 
 const router = new Router();
 router.on('GET', '/healthz', async () => json(200, {status: 'ok', service: 'access-lock-api'}));
 registerMobileRoutes(router);
 registerAdminRoutes(router);
+registerBrokerRoutes(router);
 
 const ALLOWED_HEADERS = 'Authorization, Content-Type, X-Tenant-ID, X-Device-ID';
 

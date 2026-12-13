@@ -86,6 +86,11 @@ Approval requires a reason note. The response contains the request state and OTP
 never the OTP value. Approval creates a single-use, one-minute OTP challenge for the eligible
 second party. The dashboard must not display or transport the OTP.
 
+`reject` also ends a request that is already approved but has no grant issued yet
+(`approved_waiting_second_party` or `presence_verifying`): it becomes `aborted` and the audit log
+records `unlock_request.cancelled` with the reason. Once a grant is issued the request cannot be
+cancelled (`409 request_not_pending`).
+
 ## Mobile endpoints
 
 ```text
@@ -137,6 +142,16 @@ signature. The dashboard receives only request state and delivery status; it nev
 OTP, grant signature, or raw MQTT command. The ESP32 validates the envelope, device and tenant
 binding, request and expiry fields, nonce freshness, and every required BLE presence identifier
 before allowing the actuator callback.
+
+## Broker endpoint (Worker)
+
+`POST /api/v1/broker/lock-events` takes `{"topic": "locks/{tenant}/{locker}/events", "payload": ...}`
+from the MQTT broker's rule engine, with `Authorization: Bearer <LOCK_EVENT_SECRET>`. The payload
+is the lock's event, as JSON text or an object. It answers `{"recorded": true|false}`; 400 for any
+other topic, 401 for a wrong secret and 503 when no secret of 32 or more characters is configured.
+It only reports status and can never issue a grant. A rejection that arrives while the publish is
+still being recorded ends the request as `aborted`; an actuation reported for an already closed
+request is audited as `unlock_grant.actuated_after_close`.
 
 ## State machine
 
