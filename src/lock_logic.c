@@ -338,9 +338,9 @@ void lock_logic_disconnect(lock_logic_context_t *ctx, uint16_t conn_handle)
         return;
     }
 
-    const bool affected_request =
-        ctx->state == LOCK_LOGIC_STATE_REQUEST_PENDING &&
-        (ctx->requester_conn_handle == conn_handle || ctx->approver_conn_handle == conn_handle);
+    /* A pending request needs both phones present: losing either session, including an approver
+     * that has not submitted a token yet, aborts it fail-closed (docs/BLE_PROTOCOL.md). */
+    const bool affected_request = ctx->state == LOCK_LOGIC_STATE_REQUEST_PENDING;
 
     memset(session, 0, sizeof(*session));
     if (affected_request) {

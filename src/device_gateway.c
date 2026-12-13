@@ -146,6 +146,15 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         }
         break;
     }
+    case MQTT_EVENT_ERROR:
+        if (event->error_handle != NULL) {
+            ESP_LOGE(TAG, "MQTT error: type=%d connect_return_code=%d tls_esp_err=0x%x tls_stack_err=0x%x sock_errno=%d",
+                     (int)event->error_handle->error_type, (int)event->error_handle->connect_return_code,
+                     (unsigned)event->error_handle->esp_tls_last_esp_err,
+                     (unsigned)event->error_handle->esp_tls_stack_err,
+                     event->error_handle->esp_transport_sock_errno);
+        }
+        break;
     case MQTT_EVENT_DATA:
         if (event->current_data_offset == 0) {
             s_command_length = 0;
@@ -195,15 +204,39 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
     (void)arg;
-    (void)event_data;
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *disconnected = event_data;
+        ESP_LOGW(TAG, "Wi-Fi disconnected: reason=%d (201 no AP found, 15/204 wrong password); retrying",
+                 disconnected != NULL ? (int)disconnected->reason : -1);
         xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
         esp_wifi_connect();
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ESP_LOGI(TAG, "Wi-Fi connected: got IP address");
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
     }
+}
+
+/* Stores `header_value` under `key` when it is set and differs from what NVS holds (or NVS has
+ * nothing). Returns ESP_ERR_NOT_FOUND when NVS has nothing and there is nothing to seed it with. */
+static esp_err_t sync_preference(nvs_handle_t preferences, const char *key, const char *header_value,
+                                 char *stored, size_t stored_size, bool *changed)
+{
+    size_t length = stored_size;
+    const esp_err_t read_err = nvs_get_str(preferences, key, stored, &length);
+    const bool header_set = header_value[0] != '\0';
+    if (read_err == ESP_OK) {
+        if (!header_set || strcmp(stored, header_value) == 0) return ESP_OK;
+    } else if (read_err == ESP_ERR_NVS_NOT_FOUND) {
+        if (!header_set) return ESP_ERR_NOT_FOUND;
+    } else {
+        return read_err;
+    }
+    const esp_err_t err = nvs_set_str(preferences, key, header_value);
+    if (err != ESP_OK) return err;
+    *changed = true;
+    return ESP_OK;
 }
 
 static esp_err_t load_wifi_preferences(void)
@@ -212,40 +245,27 @@ static esp_err_t load_wifi_preferences(void)
     esp_err_t err = nvs_open("wifi_cfg", NVS_READWRITE, &preferences);
     if (err != ESP_OK) return err;
 
+    /* The ignored local provisioning header is authoritative whenever it names a network: a new
+     * SSID/password in the header takes effect on the next flash without erasing NVS. With an
+     * empty header the previously stored values are used. NVS encryption is not enabled in this
+     * demo profile. */
+    bool changed = false;
+    err = sync_preference(preferences, "ssid", DEMO_WIFI_SSID, s_wifi_ssid, sizeof(s_wifi_ssid), &changed);
+    if (err == ESP_OK) {
+        err = sync_preference(preferences, "password", DEMO_WIFI_PASSWORD, s_wifi_password,
+                              sizeof(s_wifi_password), &changed);
+    }
+    if (err == ESP_OK && changed) err = nvs_commit(preferences);
+
     size_t ssid_length = sizeof(s_wifi_ssid);
     size_t password_length = sizeof(s_wifi_password);
-    esp_err_t ssid_err = nvs_get_str(preferences, "ssid", s_wifi_ssid, &ssid_length);
-    esp_err_t password_err = nvs_get_str(preferences, "password", s_wifi_password, &password_length);
-
-    /* First boot seeds the private NVS namespace from the ignored local provisioning header.
-     * Subsequent boots load the persisted preferences and do not need the values rebuilt into
-     * each new firmware image. NVS encryption is not enabled in this demo profile. */
-    bool changed = false;
-    if (ssid_err == ESP_ERR_NVS_NOT_FOUND) {
-        if (strlen(DEMO_WIFI_SSID) == 0) { nvs_close(preferences); return ESP_ERR_NOT_FOUND; }
-        err = nvs_set_str(preferences, "ssid", DEMO_WIFI_SSID);
-        if (err != ESP_OK) { nvs_close(preferences); return err; }
-        changed = true;
-    } else if (ssid_err != ESP_OK) { nvs_close(preferences); return ssid_err; }
-    if (password_err == ESP_ERR_NVS_NOT_FOUND) {
-        if (strlen(DEMO_WIFI_PASSWORD) == 0) { nvs_close(preferences); return ESP_ERR_NOT_FOUND; }
-        err = nvs_set_str(preferences, "password", DEMO_WIFI_PASSWORD);
-        if (err != ESP_OK) { nvs_close(preferences); return err; }
-        changed = true;
-    } else if (password_err != ESP_OK) { nvs_close(preferences); return password_err; }
-    if (changed) {
-        err = nvs_commit(preferences);
-        if (err != ESP_OK) { nvs_close(preferences); return err; }
-    }
-
-    ssid_length = sizeof(s_wifi_ssid);
-    password_length = sizeof(s_wifi_password);
-    err = nvs_get_str(preferences, "ssid", s_wifi_ssid, &ssid_length);
+    if (err == ESP_OK) err = nvs_get_str(preferences, "ssid", s_wifi_ssid, &ssid_length);
     if (err == ESP_OK) err = nvs_get_str(preferences, "password", s_wifi_password, &password_length);
     nvs_close(preferences);
     if (err != ESP_OK) return err;
     if (s_wifi_ssid[0] == '\0' || s_wifi_password[0] == '\0') return ESP_ERR_INVALID_STATE;
-    ESP_LOGI(TAG, "Loaded Wi-Fi settings from device preferences");
+    ESP_LOGI(TAG, "Wi-Fi settings: ssid=\"%s\" (%s)", s_wifi_ssid,
+             changed ? "updated from provisioning header" : "unchanged");
     return ESP_OK;
 }
 
@@ -285,18 +305,18 @@ static void gateway_task(void *arg)
     ESP_LOGI(TAG, "Synchronizing clock with the public NTP service before MQTT TLS");
     esp_sntp_init();
 
-    /* TLS certificate validity must be checked against a synchronized clock. */
+    /* TLS certificate validity must be checked against a synchronized clock, and grants are only
+     * valid against real time. lwIP keeps retrying the NTP request in the background, so wait for it
+     * instead of giving up: a venue network may need a few attempts, and nothing else can recover
+     * the gateway task. */
     const time_t minimum_valid_time = 1704067200; /* 2024-01-01 UTC */
-    time_t current_time = time(NULL);
-    for (int attempt = 0; current_time < minimum_valid_time && attempt < 30; ++attempt) {
+    for (int waited_s = 0; time(NULL) < minimum_valid_time; ++waited_s) {
+        if (waited_s > 0 && waited_s % 15 == 0) {
+            ESP_LOGW(TAG, "Still waiting for NTP time (%d s); UDP port 123 to 162.159.200.1 must be reachable", waited_s);
+        }
         vTaskDelay(pdMS_TO_TICKS(1000));
-        current_time = time(NULL);
     }
-    if (current_time < minimum_valid_time) {
-        ESP_LOGE(TAG, "System time did not synchronize; refusing MQTT TLS connection");
-        vTaskDelete(NULL);
-        return;
-    }
+    ESP_LOGI(TAG, "Clock synchronized: epoch=%lld", (long long)time(NULL));
 
     esp_mqtt_client_config_t mqtt_config = {
         .broker.address.uri = DEMO_MQTT_URI,
