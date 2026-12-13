@@ -3,6 +3,7 @@ import {supabaseTokenVerifier} from './auth.ts';
 import {handleRequest} from './app.ts';
 import {connect} from './db.ts';
 import {loadConfig, type Env} from './env.ts';
+import {lockEventPuller} from './lock-events.ts';
 import {OtpCrypto} from './otp.ts';
 import {grantProviders} from './providers.ts';
 
@@ -42,6 +43,8 @@ export default {
         verifyToken: supabaseTokenVerifier(config.supabaseUrl),
         // Both are null until configured: grant issuance then fails closed with a 503.
         ...await grantProviders(env),
+        // Null unless the MQTT settings exist; the app's status poll then pulls lock results.
+        lockEvents: lockEventPuller(env),
       });
     } finally {
       ctx.waitUntil(sql.end({timeout: 5}));

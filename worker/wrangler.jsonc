@@ -37,5 +37,6 @@
 	]
 	// Secrets (wrangler secret put / .dev.vars), set AFTER the first deploy: OTP_HASH_PEPPER,
 	// OTP_ENCRYPTION_KEY, GRANT_SIGNING_PRIVATE_KEY (scripts/setup-grant-key.mjs), EMQX_API_URL,
-	// EMQX_APP_ID, EMQX_APP_SECRET, LOCK_EVENT_SECRET. Step-by-step: docs/DEMO_RUNBOOK.md.
+	// EMQX_APP_ID, EMQX_APP_SECRET (or, instead, MQTT_BROKER_URL, MQTT_USERNAME, MQTT_PASSWORD),
+	// LOCK_EVENT_SECRET. Step-by-step: docs/DEMO_RUNBOOK.md.
 }

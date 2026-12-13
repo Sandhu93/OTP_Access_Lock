@@ -22,6 +22,11 @@ export interface Env {
   EMQX_API_URL?: string;
   EMQX_APP_ID?: string;
   EMQX_APP_SECRET?: string;
+  /** Grant delivery straight over MQTT 5 + TLS (preferred when all three are set):
+   * mqtts://<host>:8883 and the broker user the Worker publishes as. */
+  MQTT_BROKER_URL?: string;
+  MQTT_USERNAME?: string;
+  MQTT_PASSWORD?: string;
   /** Secret (>= 32 characters) the EMQX rule sends when it forwards lock events. */
   LOCK_EVENT_SECRET?: string;
   OTP_TTL_SECONDS?: string;

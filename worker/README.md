@@ -17,7 +17,8 @@ src/services.ts       unlock workflow: expiry, approval, OTP checks, grant issua
 src/otp.ts            OTP generation, keyed hashing, AES-GCM envelope
 src/grants.ts         grant claims and envelope (byte-compatible with the lock firmware)
 src/providers.ts      ES256 signer and EMQX HTTP publisher
-src/routes/broker.ts  lock results forwarded by an EMQX rule
+src/routes/broker.ts  lock results forwarded by an EMQX rule (and the shared handler)
+src/lock-events.ts    pulls lock results from the broker on status polls
 src/auth.ts           Supabase token verification
 src/db.ts             postgres.js connection and tenant transactions
 ```
@@ -118,6 +119,28 @@ Under **Access Control → Authorization**, let the lock's MQTT user subscribe o
 deny everything else to every client. Two things depend on this: a grant counts as delivered when
 *any* subscriber receives it, and a lock result is trusted because of the topic it arrives on.
 
+### Grant delivery over MQTT (use this if the EMQX REST API answers 403)
+
+The Worker can publish the signed grant straight to the broker over MQTT 5 with TLS (a Cloudflare
+Workers TCP socket to the broker's `8883` listener; the platform verifies the broker certificate)
+instead of calling the REST API. Set three secrets, each at the hidden prompt:
+
+```powershell
+npx wrangler secret put MQTT_BROKER_URL   # mqtts://d9665f16.ala.asia-southeast1.emqxsl.com:8883
+npx wrangler secret put MQTT_USERNAME
+npx wrangler secret put MQTT_PASSWORD
+```
+
+- `MQTT_BROKER_URL` must start with `mqtts://`; any other scheme is refused.
+- The user may be the same one the lock uses, or a new one created under **Access Control ->
+  Authentication** (preferred, so the Worker's access can be revoked on its own). It needs permission
+  to publish to `locks/<tenant>/<locker>/commands`, and to nothing else.
+- When all three exist the MQTT publisher is used and the `EMQX_API_*` values are ignored. If any of the
+  three is missing the Worker falls back to the REST API when that is fully configured, and otherwise
+  grant issuing fails closed (`grant_provider_unavailable`).
+- Delivery counts only when the broker returns a PUBACK with success. "No matching subscribers"
+  (the lock is offline) is reported as `grant_delivery_failed`, as with the REST API.
+
 ### 5. Lock results
 
 In EMQX **Data Integration**, create an HTTP Server connector for the Worker URL, then a rule:
@@ -132,7 +155,38 @@ with an HTTP action:
 - headers `Content-Type: application/json` and `Authorization: Bearer <lock-event secret>`
 - body `{"topic":"${topic}","payload":${payload}}`
 
-Without this rule a request stays at "waiting for the locker" and then expires.
+Without this rule (or the pull below) a request stays at "waiting for the locker" and then expires.
+
+### Lock confirmation without an EMQX rule
+
+The rule above is optional when the Worker has the three `MQTT_*` settings. A Worker cannot keep an
+MQTT connection open, so the app's status poll fetches the lock's verdict itself:
+
+- `GET /api/v1/mobile/unlock-requests/:id` checks the request. Only if it is `token_issued` (the grant
+  is out and the lock has not reported yet) does the Worker open a short MQTT 5 connection with the
+  fixed client id `worker-events`, clean start off and a session expiry of 3600 s, and subscribe to
+  `locks/+/+/events` at QoS 1. The broker keeps that session, so events published between polls are
+  queued and delivered on the next connect.
+- Each event goes through the same code as the webhook (`processLockEvent` in
+  `src/routes/broker.ts`, which calls `recordLockGrantResult`). The broker's PUBACK is sent only after
+  the event is recorded, so a failure means the broker redelivers it on the next poll. The pull ends
+  after 400 ms without traffic or 2.5 s in total, then the request is reloaded and returned, now
+  `actuated` or `aborted` if the lock's report was waiting.
+- Per isolate there is at most one pull at a time (concurrent polls share it) and a new one starts
+  no sooner than 1.5 s after the last. A failing pull never fails the poll; it logs
+  `lock_events.pull_failed` with the error name and a fixed reason code (`broker_auth`,
+  `broker_subscribe_refused`, `broker_timeout`, ...), never a payload or a credential.
+- Both paths are idempotent: with the EMQX rule on as well, whichever reaches the Worker first wins and
+  the other changes nothing. Neither can open the lock; they only report what the lock said.
+- The broker user in `MQTT_USERNAME` must be allowed to **subscribe** to `locks/+/+/events` in addition
+  to publishing to `locks/<tenant>/<locker>/commands`. A refused subscription shows up as
+  `broker_subscribe_refused`.
+- The subscription belongs to the persistent session. The first pull (or the first one after an hour
+  without any) creates it, and events published before that are not queued. If the very first unlock
+  after a long idle period stays at "waiting for the locker", that is why; the next one works.
+- Two Worker isolates polling at the same moment take the session over from each other (the broker
+  sends DISCONNECT 0x8E to the older one). That is handled quietly and nothing is lost, because
+  unacknowledged messages stay in the session.
 
 ### 6. Grant signing key and lock firmware
 

@@ -17,7 +17,10 @@ import {
   audit, freshPresenceUserIds, issueGrantIfReady, lockChallenge, normalizeRequest, normalizeStaleRequests, verifyOtp,
 } from '../services.ts';
 import {unlockRequestView, unlockRequestViews} from '../views.ts';
-import {APPROVED_WAITING, EXPIRED, OTP_LOCKED_OUT, PRESENCE_VERIFYING, REQUEST_WINDOW_MINUTES} from '../workflow.ts';
+import {
+  APPROVED_WAITING, EXPIRED, OTP_LOCKED_OUT, PRESENCE_VERIFYING, REQUEST_WINDOW_MINUTES, TOKEN_ISSUED,
+} from '../workflow.ts';
+import {processLockEvent} from './broker.ts';
 
 const FINGERPRINT = /^[0-9a-f]{32,128}$/;
 const OTP_CODE = /^\d{6}$/;
@@ -210,7 +213,7 @@ async function getUnlockRequest(request: Request, deps: Deps, params: Record<str
   const identity = await mobileIdentity(request, deps);
   const requestId = params.requestId ?? '';
   if (!isUuid(requestId)) throw new ApiError(404, 'request not found');
-  const result = await withTenant(deps.sql, identity.tenantId, async tx => {
+  const load = () => withTenant(deps.sql, identity.tenantId, async tx => {
     await requireActiveDevice(tx, identity);
     const [owned] = await tx`
       select 1 from access_lock.unlock_requests
@@ -226,7 +229,34 @@ async function getUnlockRequest(request: Request, deps: Deps, params: Record<str
       },
     };
   });
+  let result = await load();
+  // The grant is out and only the lock's verdict is missing: fetch it from the broker now rather
+  // than depending on a broker rule to push it.
+  if (result.view?.status === TOKEN_ISSUED && (await pullLockResults(deps)) > 0) result = await load();
+  // Warm-up: while the second party is entering the OTP, subscribe once so the broker queues the
+  // lock's verdict for the pull above (a cold session would drop the first verdict after an idle
+  // hour). Results are handled the same way; nothing here issues or opens anything.
+  else if (result.view?.status === PRESENCE_VERIFYING) await pullLockResults(deps);
   return json(200, {...result.view, presence: result.presence});
+}
+
+/** Pulls pending lock events and applies each exactly like the webhook does. A failure here must
+ * never fail the status poll, so it is logged by name only and reported as "nothing handled". */
+async function pullLockResults(deps: Deps): Promise<number> {
+  if (!deps.lockEvents) return 0;
+  try {
+    return await deps.lockEvents.pull(async (topic, payload) => {
+      await processLockEvent(deps.sql, topic, payload);
+    });
+  } catch (error) {
+    // The reason is one of this code base's fixed failure codes (broker_auth, broker_timeout, ...).
+    console.warn(JSON.stringify({
+      event: 'lock_events.pull_failed',
+      error: error instanceof Error ? error.name : 'unknown',
+      reason: error instanceof GrantDeliveryFailed ? error.reason : undefined,
+    }));
+    return 0;
+  }
 }
 
 // --- Presence ------------------------------------------------------------------------------

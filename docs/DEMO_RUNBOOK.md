@@ -242,6 +242,45 @@ one stored in Cloudflare; `503` means `LOCK_EVENT_SECRET` is not set yet.
 If the rule never fires in the real run: check the lock is publishing to
 `locks/<tenant>/<locker>/events` (the serial log shows it) and that the rule is enabled.
 
+### Lock confirmation without an EMQX rule
+
+If the rule in 4d fails inside EMQX (its HTTP action reports failures and nothing reaches the Worker),
+skip it. With the three `MQTT_*` secrets from 4e set, the Worker asks the broker for the lock's result
+itself: while a request is at "token issued", each status poll of the app (`GET .../unlock-requests/<id>`)
+opens a short MQTT connection (client id `worker-events`, kept session, subscribed to
+`locks/+/+/events`), records any waiting `unlock_grant_accepted` / `unlock_grant_rejected` exactly as the
+rule would, and answers with the new status. Expect the phone to show "unlocked" (or the failure) within
+one or two polls of the lock reporting.
+
+- The Worker's broker user needs permission to **subscribe** to `locks/+/+/events` as well as publish to
+  `locks/<tenant>/<locker>/commands`.
+- The rule is optional and both can be on together; the result is recorded once either way.
+- The broker session is created by the first poll at "token issued" and lives one hour. After a longer
+  quiet spell the first unlock can stay "waiting for the locker" because its result was published before
+  the subscription existed; run one rehearsal unlock before the demo to open the session.
+- In the Worker logs, `lock_events.pull_failed` with `reason: broker_subscribe_refused` means the
+  authorization rules block that subscription; `broker_auth` means the user or password is wrong.
+
+## 4e. Grant delivery over MQTT (use this if the EMQX REST API answers 403)
+
+If the test in 4a answers `403` (the REST API may not exist on a free Serverless deployment), skip the
+`EMQX_API_*` secrets and let the Worker publish over MQTT with TLS instead. It connects to the broker's
+`8883` listener the same way the lock does. Set three secrets in the `worker` folder; each is a hidden
+prompt:
+
+```powershell
+npx wrangler secret put MQTT_BROKER_URL   # paste: mqtts://d9665f16.ala.asia-southeast1.emqxsl.com:8883
+npx wrangler secret put MQTT_USERNAME
+npx wrangler secret put MQTT_PASSWORD
+```
+
+- The user can be the one the lock uses (4b) or a new one under **Access Control -> Authentication**. A
+  separate user is better: you can revoke it without touching the lock. If you add authorization rules
+  (4c), allow it to publish to `locks/<tenant-id>/<locker-id>/commands` only.
+- When all three exist, the MQTT publisher takes priority and any `EMQX_API_*` secrets are ignored. If
+  one is missing the Worker uses the REST API if that is configured, else grant issuing fails closed.
+- Then continue as normal: the lock-result rule (4d) and everything after it are unchanged.
+
 ## 5. Worker secrets
 
 Run these from `worker\`. The first two make random keys and send them straight to Cloudflare without
@@ -275,7 +314,8 @@ npx wrangler secret list
 ```
 
 Expected names: `OTP_HASH_PEPPER`, `OTP_ENCRYPTION_KEY`, `EMQX_API_URL`, `EMQX_APP_ID`,
-`EMQX_APP_SECRET`, `LOCK_EVENT_SECRET`.
+`EMQX_APP_SECRET`, `LOCK_EVENT_SECRET` (with step 4e, `MQTT_BROKER_URL`, `MQTT_USERNAME` and `MQTT_PASSWORD`
+instead of the three `EMQX_API_*` names).
 
 If `secret put` asks "There doesn't seem to be a Worker called ... create one?": you skipped step 3. Answer
 no, run `npm run deploy`, then retry.
